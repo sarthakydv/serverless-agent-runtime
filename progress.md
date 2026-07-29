@@ -3,8 +3,12 @@
 ## Current State
 
 **Last Updated:** 2026-07-30
-**Active Feature:** feat-003 — **blocked at the M0 gate**
-**Next Feature:** decision needed (see Blockers), then feat-004 or feat-005
+**Active Feature:** feat-005 — in-progress, de-risked, loop not yet built
+**Next Feature:** finish feat-005; retry feat-003 if Workers Paid has landed
+
+> The z.ai key in `~/.pi/agent/auth.json` was exposed this session by a failed
+> redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
+> `.dev.vars` is a different key and was never printed.
 
 ## Status
 
@@ -22,13 +26,27 @@
       reaches the HTTP response from dynamically loaded code, a fresh isolate is
       created per call, and the isolate's `env` is empty.
 
+- [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
+      2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
+      with this project is Dynamic Workers (1,000 unique/mo included, then
+      $0.002 each per day — effectively per-`run_js`-call pricing). Everything
+      else sits inside the included tiers. The larger cost risk is z.ai token
+      spend on feat-019, which is unmeasured.
+
 ### What's In Progress
 
-- Nothing. feat-003 stopped at the gate.
+- **feat-005** — de-risk complete, loop not built. `pi-agent-core` and `pi-ai`
+  both bundle for `workerd`; `nodejs_compat` added for the one `node:fs` import.
+  **No model call has been made from inside the DO yet**, so the acceptance
+  check has not passed. Remaining work is enumerated in `session-handoff.md`.
 
 ### What's Next
 
-Blocked on a plan decision, not on code. See below.
+1. Finish feat-005 — `streamFn` over `openai-completions` → z.ai, an `echo`
+   tool, and a POST route proving a streamed response plus a tool round-trip.
+2. Then feat-006 → feat-008. None of that chain touches a Worker Loader, so it
+   proceeds regardless of the plan question.
+3. Retry feat-003 whenever Workers Paid lands — a ~10-minute job.
 
 ## Blockers / Risks
 
@@ -44,11 +62,22 @@ Blocked on a plan decision, not on code. See below.
       Containers, so Workers Paid is not required by the architecture." That is
       wrong. Worker Loaders require Workers Paid, so the project's true floor is
       **$5/mo, not $0**.
-- [ ] pi's lower layers may assume more of an OS than expected. feat-005 finds
-      out. Fallback: hand-rolled loop against the same z.ai endpoint;
-      architecture claims survive, the "built on pi" detail does not.
+- [x] ~~pi's lower layers may assume more of an OS than expected.~~
+      **Resolved in our favour.** Both `pi-agent-core` and `pi-ai` bundle for
+      `workerd` (103 KiB / 92 KiB gzip). The heavy provider SDKs are lazily
+      imported and never bundled. The only OS assumption is one `node:fs` import
+      in `pi-ai/utils/provider-env.js`, cleared by the stock `nodejs_compat`
+      flag. The hand-rolled-loop fallback is not needed and the "built on pi"
+      detail survives.
 - [ ] R2 may require a payment method even at $0 usage. Confirm in feat-004 —
-      and note this question partly dissolves if Workers Paid is purchased.
+      moot if Workers Paid is purchased, since a card is then on file.
+- [ ] **Unverified:** whether feat-005 → feat-008 would deploy on the *free*
+      plan. Nothing in that chain uses a Worker Loader, but the free plan's
+      10 ms CPU-per-invocation limit has not been tested against a streaming
+      agent turn. A real experiment, not an assumption.
+- [ ] **The real cost risk is not Cloudflare.** feat-019 is 90 runs per sweep
+      against GLM. Unmeasured, and likely to exceed the $5 infra line. feat-017
+      must record it before any sweep runs at scale.
 
 ## Decisions Made
 
@@ -74,6 +103,8 @@ Blocked on a plan decision, not on code. See below.
   `src/isolate.ts`, `test/routes.test.ts`
 - Updated: `feature_list.json`, `docs/DECISIONS.md`, `progress.md`,
   `session-handoff.md`
+- Dependencies added for feat-005: `@earendil-works/pi-agent-core@0.82.1`,
+  `@earendil-works/pi-ai@0.82.1`. `nodejs_compat` added to `wrangler.jsonc`.
 
 ## Evidence of Completion
 
