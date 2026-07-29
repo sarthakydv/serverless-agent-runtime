@@ -22,6 +22,11 @@ describe("parseRoute", () => {
       threadId: "alpha",
       action: "spike",
     });
+    expect(parseRoute("/thread/alpha/chat")).toEqual({
+      kind: "thread",
+      threadId: "alpha",
+      action: "chat",
+    });
   });
 
   test("trailing slashes are tolerated", () => {

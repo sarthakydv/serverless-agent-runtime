@@ -24,6 +24,11 @@ Format:
 - [ ] End-to-end turn latency (T4.3)
 - [ ] Pass rates: constrained vs open-ended, per model tier (T4.3)
 - [ ] Adversarial isolation test result (T4.4)
+- [ ] Whether provider SSE reaches a **deployed** Worker in ~16 KB blocks the
+      way it does under local `wrangler dev` (feat-005 finding; gates T1.3/T1.4)
+- [ ] GLM token spend per eval run — the z.ai coding plan publishes no per-token
+      rates, so `src/model.ts` carries `cost: 0` and cost must be measured some
+      other way (T4.1)
 
 ---
 
@@ -152,6 +157,150 @@ because it does not bear on the gate — the gate failed at upload, before any
 request was ever made. **The "deployed Worker Loader returns the isolate's
 string" check has therefore not passed, and no deployed round-trip number
 exists yet.**
+
+## 2026-07-30 — Agent loop runs inside the DO against GLM (feat-005, T1.1)
+
+**Built:** `streamFn` (`src/stream.ts`) over `pi-ai`'s `openai-completions`
+`streamSimple`, an `echo` `AgentTool` (`src/tools/echo.ts`), and
+`POST /thread/:id/chat` streaming newline-delimited JSON out of the Durable
+Object. Built on the `Agent` class from `@earendil-works/pi-agent-core`, not
+`createAgentSession` — as the feat-005 de-risk entry required.
+
+**Ran** (`wrangler dev` 4.115.0, local, `glm-4.7`):
+
+```
+$ curl -N -X POST localhost:8787/thread/feat005/chat \
+    -d '{"prompt":"Use the echo tool to echo exactly: serverless-agent-runtime feat-005"}'
+{"type":"start","model":"glm-4.7","thread":"feat005"}
+{"type":"tool_call","toolCallId":"tool-16b5b829…","toolName":"echo","args":{"text":"serverless-agent-runtime feat-005"}}
+{"type":"tool_result","toolCallId":"tool-16b5b829…","toolName":"echo","isError":false,"result":{"echoed":"serverless-agent-runtime feat-005","echoCallsInThisThread":1}}
+{"type":"text","delta":"Echoe"} … {"type":"text","delta":"hread = 1."}
+{"type":"done","text":"Echoed: \"serverless-agent-runtime feat-005\" with echoCallsInThisThread = 1.","echoCalls":1,"stopReason":"stop"}
+```
+
+**How the tool call is proved to have executed in the DO, not hallucinated:**
+`echo` increments an `echo_calls` row in the DO's own SQLite and returns the new
+count. The model cannot see or guess that number.
+
+```
+turn 2, same thread   -> echoCallsInThisThread: 2   (state survived the turn)
+turn 1, other thread  -> echoCallsInThisThread: 1   (separate DO, isolated)
+```
+
+**Measured, local `wrangler dev`, `glm-4.7`, one tool call + one text turn:**
+
+| | ms |
+|---|---|
+| `start` event | 22 |
+| tool call issued | 2384 |
+| tool result | 2384 |
+| first text delta | 4477 |
+| turn complete | 4479 |
+
+Single sample, laptop, local dev, unmeasured network. **Not a resume number** —
+feat-019 owns end-to-end latency and has to re-take it.
+
+## 2026-07-30 — ⚠️ Token streaming is block-granular, and the cause is upstream of us (feat-005)
+
+**Observed:** within one model turn, every text delta arrives in the same
+millisecond. A 150-word answer produced 30+ `text` events all timestamped
+5204–5207 ms. The response *is* a stream — `start` (22 ms), tool call (2384 ms)
+and text (4477 ms) arrive seconds apart in the same body — but tokens inside a
+turn do not trickle.
+
+**Four measurements, to find which layer buffers:**
+
+1. **z.ai streams fine to the host.** `curl -N` against
+   `api.z.ai/api/coding/paas/v4/chat/completions` with `stream:true` delivered
+   172 SSE lines smoothly, ~20 lines per 2 s, over 27.2 s. Repeated
+   `--compressed` (gzip): still smooth, 241 lines over 42.6 s. **Gzip is not
+   the cause.**
+2. **The DO → client transport is not the buffer.** A route emitting a line
+   every 300 ms was read by the client at 20, 320, 621, 922, 1223 ms — exact.
+3. **workerd's subrequest machinery is not the buffer.** The Worker fetching
+   that same 300 ms tick stream got 20 chunks at 4, 305, 606, 907, … ms —
+   chunk-for-chunk, no coalescing.
+4. **The provider's SSE body reaches the Worker in ~16 KB blocks.** Same
+   request as (1), issued by raw `fetch` from inside the Worker, chunks grouped
+   by arrival within 50 ms:
+
+   ```
+    9801 ms   120 chunks   15506 bytes
+   17131 ms   146 chunks   15946 bytes
+   24022 ms   147 chunks   16074 bytes
+   ```
+
+   413 chunks / 47 526 bytes total, delivered as three ~16 KB blocks ~7 s apart.
+
+**Concluded:** the agent loop and the DO's response stream are both correct and
+incremental. Incrementality is lost below them, on the outbound HTTPS
+connection to z.ai as seen from inside local `wrangler dev`, which surfaces the
+SSE body in ~16 KB blocks. A short answer's SSE is smaller than one block, so it
+lands as a single burst — that is the whole of what was observed at the top.
+
+**Deliberately not worked around.** There is nothing above this layer to fix,
+and faking token-level delivery (chunking a finished string on a timer) would
+make the feat-008 resumable-stream demo a lie about where tokens come from.
+
+**Unresolved, and it matters:** whether this reproduces on a *deployed* Worker.
+It could not be tested — feat-003's billing gate blocks deploying this stack. If
+it does reproduce, **feat-007 (token streaming) and feat-008 (the demo shot)
+are affected**, so re-take measurement (4) as the first step of feat-007.
+Do not assume either way.
+
+**To reproduce:** a temporary `/probe/*` route that (a) emits a fixed-interval
+tick stream, (b) fetches it from inside the Worker, and (c) raw-`fetch`es the
+z.ai completions endpoint recording `reader.read()` arrival offsets and byte
+lengths. It was removed after measuring rather than left in — it is a GET route
+that spends model tokens.
+
+## 2026-07-30 — Retry of the feat-003 gate on the real account (control)
+
+**Why:** the first attempt ran against a *temporary preview* account because no
+Cloudflare credentials were on the machine. "Temporary preview accounts can't
+use Dynamic Workers" was a live alternative explanation for `10195`. This retry
+removes it.
+
+**Ran:** `bunx wrangler login` had since been completed, so the machine now
+holds an OAuth token for a real, permanent account:
+
+```
+$ bunx wrangler whoami
+👋 You are logged in with an OAuth Token, associated with the email saarthak.yadav@proton.me.
+┌────────────────────────────────────┬──────────────────────────────────┐
+│ Account Name                       │ Account ID                       │
+│ Saarthak.yadav@proton.me's Account │ 187524bf959178cf8306d1e216c31cad │
+└────────────────────────────────────┴──────────────────────────────────┘
+```
+
+Then `bunx wrangler deploy` (not `--temporary`), same commit, same
+`worker_loaders` block, wrangler 4.115.0:
+
+```
+Total Upload: 4.30 KiB / gzip: 1.84 KiB
+Your Worker has access to the following bindings:
+Binding                             Resource
+env.AGENT_THREAD (AgentThread)      Durable Object
+env.LOADER                          Worker Loader
+
+✘ [ERROR] A request to the Cloudflare API
+  (/accounts/187524bf959178cf8306d1e216c31cad/workers/scripts/serverless-agent-runtime)
+  failed.
+
+  In order to use Dynamic Workers, you must switch to a paid plan at
+  https://dash.cloudflare.com/187524bf959178cf8306d1e216c31cad/workers/plans.
+  [code: 10195]
+```
+
+**Concluded:** byte-identical failure mode on a different, permanent account —
+same code, same message, same account-scoped plans URL. The gate is a property
+of **the plan, not the account type**. Workers Paid remains the only thing
+between this project and a deployed Worker Loader; there is nothing to work
+around and nothing else to try. feat-003 stays `blocked`, and again **no
+substitute was made**.
+
+**Still not passed:** the T0.3 acceptance check (deployed URL returns the
+isolate's string). No deployed round-trip number exists.
 
 ## 2026-07-30 — Cost analysis for unblocking feat-003 (Workers Paid)
 

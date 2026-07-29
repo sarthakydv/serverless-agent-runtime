@@ -12,7 +12,9 @@ function json(body: unknown, status = 200): Response {
 
 export default {
   async fetch(request, env): Promise<Response> {
-    const route = parseRoute(new URL(request.url).pathname);
+    const url = new URL(request.url);
+
+    const route = parseRoute(url.pathname);
 
     switch (route.kind) {
       case "health":
@@ -22,6 +24,16 @@ export default {
         const stub = env.AGENT_THREAD.get(
           env.AGENT_THREAD.idFromName(route.threadId),
         );
+
+        // The agent turn streams, so it goes to the DO's fetch handler rather
+        // than an RPC method — the response body is still being written when
+        // the Response is returned.
+        if (route.action === "chat") {
+          if (request.method !== "POST") {
+            return json({ error: "chat requires POST" }, 405);
+          }
+          return stub.fetch(request);
+        }
 
         if (route.action === "spike") {
           const spike = await stub.spike();
@@ -45,7 +57,11 @@ export default {
         return json(
           {
             error: "not found",
-            routes: ["/health", "/thread/:id/(bump|count|spike)"],
+            routes: [
+              "/health",
+              "/thread/:id/(bump|count|spike)",
+              "POST /thread/:id/chat",
+            ],
           },
           404,
         );

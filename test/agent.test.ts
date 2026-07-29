@@ -1,0 +1,70 @@
+import { describe, expect, test } from "bun:test";
+import { DEFAULT_MODEL_ID, resolveModel, ZAI_BASE_URL } from "../src/model";
+import { streamFn } from "../src/stream";
+import { createEchoTool } from "../src/tools/echo";
+import { encodeWireEvent } from "../src/wire";
+
+describe("resolveModel", () => {
+  test("defaults, and every model targets z.ai's completions endpoint", () => {
+    expect(resolveModel().id).toBe(DEFAULT_MODEL_ID);
+    for (const id of ["glm-4.5-air", "glm-4.7", "glm-5.2"]) {
+      const model = resolveModel(id);
+      expect(model.id).toBe(id);
+      expect(model.api).toBe("openai-completions");
+      expect(model.baseUrl).toBe(ZAI_BASE_URL);
+    }
+  });
+
+  test("rejects an unknown id rather than silently falling back", () => {
+    expect(() => resolveModel("gpt-4")).toThrow(/Unknown model/);
+  });
+});
+
+describe("echo tool", () => {
+  test("echoes, and reports the count the host handed it", async () => {
+    const seen: string[] = [];
+    const tool = createEchoTool((text) => {
+      seen.push(text);
+      return seen.length;
+    });
+
+    const first = await tool.execute("call-1", { text: "hello" });
+    const second = await tool.execute("call-2", { text: "again" });
+
+    expect(seen).toEqual(["hello", "again"]);
+    expect(first.details).toEqual({ echoed: "hello", echoCallsInThisThread: 1 });
+    expect(second.details).toEqual({
+      echoed: "again",
+      echoCallsInThisThread: 2,
+    });
+    // The model sees the count too — that is what makes it usable as evidence.
+    expect(first.content[0]).toEqual({
+      type: "text",
+      text: JSON.stringify({ echoed: "hello", echoCallsInThisThread: 1 }),
+    });
+  });
+});
+
+describe("streamFn", () => {
+  test("a missing key becomes a stream error, not a throw", async () => {
+    const model = resolveModel();
+    // The contract the agent loop relies on: failures arrive as events.
+    const stream = await streamFn(model, { messages: [] }, {});
+
+    const types: string[] = [];
+    for await (const event of stream) types.push(event.type);
+
+    expect(types).toEqual(["error"]);
+    const result = await stream.result();
+    expect(result.stopReason).toBe("error");
+    expect(result.errorMessage).toMatch(/No API key/);
+  });
+});
+
+describe("encodeWireEvent", () => {
+  test("one JSON object per line", () => {
+    expect(encodeWireEvent({ type: "text", delta: "hi" })).toBe(
+      '{"type":"text","delta":"hi"}\n',
+    );
+  });
+});

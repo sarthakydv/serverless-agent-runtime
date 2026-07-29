@@ -10,7 +10,7 @@ export type Route =
 
 export type ThreadAction = (typeof THREAD_ACTIONS)[number];
 
-const THREAD_ACTIONS = ["bump", "count", "spike"] as const;
+const THREAD_ACTIONS = ["bump", "count", "spike", "chat"] as const;
 
 function isThreadAction(value: string): value is ThreadAction {
   return (THREAD_ACTIONS as readonly string[]).includes(value);
@@ -23,7 +23,7 @@ export function parseRoute(pathname: string): Route {
     return { kind: "health" };
   }
 
-  // /thread/:id/(bump|count|spike)
+  // /thread/:id/(bump|count|spike|chat)
   if (parts.length === 3 && parts[0] === "thread") {
     const threadId = parts[1]!;
     const action = parts[2]!;

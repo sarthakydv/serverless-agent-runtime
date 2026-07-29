@@ -3,8 +3,8 @@
 ## Current State
 
 **Last Updated:** 2026-07-30
-**Active Feature:** feat-005 — in-progress, de-risked, loop not yet built
-**Next Feature:** finish feat-005; retry feat-003 if Workers Paid has landed
+**Active Feature:** none — feat-005 done, M1 continues
+**Next Feature:** feat-006 — transcript and event schema
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed this session by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -25,6 +25,10 @@
 - [x] **feat-002** — Worker Loader spike, local. `"hello from an isolate"`
       reaches the HTTP response from dynamically loaded code, a fresh isolate is
       created per call, and the isolate's `env` is empty.
+- [x] **feat-005** — the agent loop runs inside the Durable Object. `POST
+      /thread/:id/chat` streams NDJSON; a tool call round-trips; the `echo`
+      tool's counter lives in the DO's own SQLite, so the round-trip is provable
+      rather than assertable. Built on `pi-agent-core`'s `Agent` class.
 
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
@@ -35,17 +39,16 @@
 
 ### What's In Progress
 
-- **feat-005** — de-risk complete, loop not built. `pi-agent-core` and `pi-ai`
-  both bundle for `workerd`; `nodejs_compat` added for the one `node:fs` import.
-  **No model call has been made from inside the DO yet**, so the acceptance
-  check has not passed. Remaining work is enumerated in `session-handoff.md`.
+- Nothing. feat-005 closed; no feature is `in-progress`.
 
 ### What's Next
 
-1. Finish feat-005 — `streamFn` over `openai-completions` → z.ai, an `echo`
-   tool, and a POST route proving a streamed response plus a tool round-trip.
-2. Then feat-006 → feat-008. None of that chain touches a Worker Loader, so it
-   proceeds regardless of the plan question.
+1. **feat-006** — transcript and event schema. The `WireEvent` vocabulary in
+   `src/wire.ts` was written to become rows in the `events` table, so that is
+   the natural seam.
+2. Then feat-007 → feat-008. **Re-take the ~16 KB block measurement first** —
+   see the risk below; it decides whether feat-007 can deliver tokens
+   incrementally at all.
 3. Retry feat-003 whenever Workers Paid lands — a ~10-minute job.
 
 ## Blockers / Risks
@@ -75,6 +78,16 @@
       plan. Nothing in that chain uses a Worker Loader, but the free plan's
       10 ms CPU-per-invocation limit has not been tested against a streaming
       agent turn. A real experiment, not an assumption.
+- [ ] **Token streaming is block-granular, and it is not our layer.** Within one
+      model turn every text delta arrives in the same millisecond. Four
+      measurements place the cause below the agent loop and below the DO's
+      response stream: the provider's SSE body reaches the Worker in ~16 KB
+      blocks (15506 / 15946 / 16074 bytes, ~7 s apart) under local
+      `wrangler dev`, while the same endpoint streams smoothly to `curl` on the
+      host. A short answer fits inside one block, so it lands as one burst.
+      **Untested on a deployed Worker** — feat-003's gate blocks it. This is a
+      live risk to feat-007 and feat-008; re-measure before building on it. Full
+      detail in `docs/DECISIONS.md`.
 - [ ] **The real cost risk is not Cloudflare.** feat-019 is 90 runs per sweep
       against GLM. Unmeasured, and likely to exceed the $5 infra line. feat-017
       must record it before any sweep runs at scale.
@@ -101,10 +114,13 @@
 - Added: `package.json`, `tsconfig.json`, `wrangler.jsonc`, `bun.lock`,
   `src/index.ts`, `src/env.ts`, `src/routes.ts`, `src/agent-thread.ts`,
   `src/isolate.ts`, `test/routes.test.ts`
+- Added for feat-005: `src/model.ts`, `src/stream.ts`, `src/wire.ts`,
+  `src/tools/echo.ts`, `test/agent.test.ts`
 - Updated: `feature_list.json`, `docs/DECISIONS.md`, `progress.md`,
   `session-handoff.md`
 - Dependencies added for feat-005: `@earendil-works/pi-agent-core@0.82.1`,
-  `@earendil-works/pi-ai@0.82.1`. `nodejs_compat` added to `wrangler.jsonc`.
+  `@earendil-works/pi-ai@0.82.1`, `typebox@1.1.38` (imported directly by the
+  echo tool's schema). `nodejs_compat` added to `wrangler.jsonc`.
 
 ## Evidence of Completion
 
@@ -113,6 +129,12 @@
 - [x] feat-002 — three consecutive `/thread/demo/spike` calls each returned
       `{"message":"hello from an isolate","callsInThisIsolate":1,"envKeys":[]}`.
 - [ ] feat-003 — **did not pass.** Deploy rejected before any request was made.
+      Retried on a real permanent account after `wrangler login`: identical
+      `[code: 10195]`. The gate is the plan, not the account type.
+- [x] feat-005 — `{"type":"tool_result",...,"result":{"echoed":"serverless-agent-runtime feat-005","echoCallsInThisThread":1}}`
+      followed by a `done` event carrying the model's own restatement of that
+      count. Second turn on the same thread read 2; first turn on another thread
+      read 1.
 
 ## Notes for Next Session
 
