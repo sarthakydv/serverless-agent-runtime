@@ -152,3 +152,95 @@ because it does not bear on the gate — the gate failed at upload, before any
 request was ever made. **The "deployed Worker Loader returns the isolate's
 string" check has therefore not passed, and no deployed round-trip number
 exists yet.**
+
+## 2026-07-30 — Cost analysis for unblocking feat-003 (Workers Paid)
+
+**Ran:** read the current Cloudflare pricing pages (fetched 2026-07-30):
+`workers/platform/pricing`, `durable-objects/platform/pricing`, `r2/pricing`,
+`dynamic-workers/pricing`, `dynamic-workers/usage/limits`.
+
+**Got — published rates, quoted:**
+
+| Product | Included on Workers Paid | Overage |
+|---|---|---|
+| Workers base | — | **$5/mo minimum** |
+| Workers requests | 10 M / mo | $0.30 / M |
+| Workers CPU | 30 M CPU-ms / mo | $0.02 / M CPU-ms |
+| **Dynamic Workers** | **1,000 unique / mo** | **$0.002 per Dynamic Worker per day** |
+| DO requests | 1 M / mo | $0.15 / M |
+| DO duration | 400,000 GB-s / mo | $12.50 / M GB-s |
+| DO SQLite rows read | 25 B / mo | $0.001 / M |
+| DO SQLite rows written | 50 M / mo | $1.00 / M |
+| DO SQLite storage | 5 GB-mo | $0.20 / GB-mo |
+| R2 storage | 10 GB-mo | $0.015 / GB-mo |
+| R2 Class A ops | 1 M / mo | $4.50 / M |
+| R2 Class B ops | 10 M / mo | $0.36 / M |
+| R2 egress | unlimited | **free** |
+
+Two findings that were not obvious before reading the pages:
+
+1. **Dynamic Workers have their own billing dimension**, not just CPU. Docs:
+   *"You are billed for each unique Dynamic Worker created in a day"*, billing
+   live since **26 May 2026**. For code mode — where every isolate is a
+   one-off — this is effectively **$0.002 per `run_js` call** once the monthly
+   1,000 are used up. This is the only line item in the whole stack that scales
+   with what this project actually does.
+2. **Dynamic Worker requests and CPU also count against the parent Workers
+   plan** (*"They count toward your Workers requests and CPU usage"*), so
+   isolate CPU is not billed twice but is not free either.
+
+**Concluded — projected monthly cost:**
+
+Fixed: **$5.00/mo.** Every other Cloudflare line item lands inside the included
+tier at this project's scale, by wide margins:
+
+- Requests / CPU: a full eval sweep is ~90 task-runs. Even at a generous
+  100 CPU-ms per isolate, that is ~5 orders of magnitude under the 30 M CPU-ms
+  included.
+- DO duration: feat-008 adopts the WebSocket **Hibernation** API, so idle
+  sockets do not accrue GB-s. Hibernation was already planned for correctness;
+  it also happens to keep the single most expensive DO dimension near zero.
+- SQLite / R2: this project's data is megabytes. Included tiers are GB.
+
+Variable: **Dynamic Workers only.** The break-even is 1,000 `run_js` calls per
+month. Sensitivity, since the real per-sweep call count is **not yet measured**:
+
+| `run_js` calls per full eval sweep | Sweeps before overage | Cost of a 10-sweep month |
+|---|---|---|
+| 150 | ~6 | $5.00 |
+| 300 | ~3 | $5.00 + $4.00 = **$9.00** |
+| 600 | ~1 | $5.00 + $10.00 = **$15.00** |
+
+**These are arithmetic on the published rate, not a measurement.** The real
+figure is owed by feat-017, which is already specified to record tokens,
+wall-clock, and cost per task. Replace this table with the measured number then;
+do not quote it as a result before that.
+
+**Cost-control levers already in the design, no changes needed:**
+
+- Local `wrangler dev` runs Worker Loaders with **no plan and no billing**
+  (feat-002). All iteration stays local; the deployed Worker is for the demo and
+  the final sweep only. This is the main reason the estimate stays near the $5
+  floor.
+- `LOADER.get(null, …)` gives a fresh isolate per call, which is a *correctness*
+  requirement here. Note the tension: if it ever becomes acceptable to reuse an
+  isolate across calls, `get(name, …)` would collapse many billable unique
+  Dynamic Workers into one. **Do not take that trade** — freshness per call is
+  the claim.
+
+**The larger cost is not Cloudflare.** feat-019 runs 15 tasks × 2 arms × 3 model
+tiers = 90 runs per sweep against GLM via z.ai. That token spend is unmeasured
+and is very likely to exceed the $5 infrastructure line. feat-017 must record it
+before any sweep is run at scale.
+
+**Also decided:** feat-004's open question — *"does R2 require a payment
+method?"* — is moot if Workers Paid is purchased, since a card is then on file.
+Keep the feature; drop that sub-question from it.
+
+**Not verified:** whether the *rest* of the project (agent loop, WebSocket
+hibernation, resumable streams — feat-005 → feat-008) would deploy on the
+**free** plan. Nothing in that chain uses a Worker Loader, so the feat-003 gate
+does not obviously apply to it, but the free plan's 10 ms CPU-per-invocation
+limit has not been tested against a streaming agent turn. If the $5 is declined,
+that is the question to answer next, and it is a real experiment, not an
+assumption.
