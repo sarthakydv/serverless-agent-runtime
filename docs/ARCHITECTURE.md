@@ -1,0 +1,158 @@
+# Architecture
+
+Target design. Written before implementation — expect drift, and update this
+file when reality disagrees. Reality wins.
+
+```
+browser ──WS──> Worker (router)
+                   │
+                   ├── DO: AgentThread  (one per conversation)
+                   │      ├── agent loop (pi lower layers → GLM via z.ai)
+                   │      ├── SQLite: transcript + event log + file table
+                   │      └── capability host (RPC targets for the sandbox)
+                   │             │
+                   │             └── Worker Loader ──> fresh V8 isolate per run_js
+                   │                                     (model-written TS,
+                   │                                      no credentials inside)
+                   └── R2 bucket (blobs above the spillover threshold)
+```
+
+No VM. No container. No always-on anything.
+
+## Durable Object: `AgentThread`
+
+One instance per conversation thread. Holds the agent loop, the transcript,
+the filesystem, and the capability host. Its SQLite database *is* the
+persistence layer — there is no external database.
+
+Tenant identity is captured in the constructor from the DO's own name/id. It is
+never a parameter that flows through the model, the tools, or the sandbox.
+
+### Tables
+
+```sql
+-- Filesystem. Content is inline below the threshold, in R2 above it.
+CREATE TABLE files (
+  path     TEXT PRIMARY KEY,   -- absolute, normalized: /workspace/src/index.ts
+  parent   TEXT NOT NULL,      -- for cheap ls
+  kind     TEXT NOT NULL,      -- 'file' | 'dir'
+  size     INTEGER NOT NULL,
+  mtime    INTEGER NOT NULL,
+  storage  TEXT NOT NULL,      -- 'inline' | 'r2'
+  content  BLOB,               -- non-null iff storage='inline'
+  r2_key   TEXT                -- non-null iff storage='r2'
+);
+CREATE INDEX files_parent ON files(parent);
+
+-- Model-facing conversation.
+CREATE TABLE messages (
+  seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+  role     TEXT NOT NULL,
+  content  TEXT NOT NULL,      -- JSON
+  ts       INTEGER NOT NULL
+);
+
+-- Client-facing stream. The mirror.
+CREATE TABLE events (
+  seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+  type     TEXT NOT NULL,      -- 'token' | 'tool_start' | 'tool_end' | 'done' | 'error'
+  payload  TEXT NOT NULL,      -- JSON
+  ts       INTEGER NOT NULL
+);
+```
+
+### The dual-transcript mirror
+
+Two views of the same turn, written in the **same transaction**:
+
+- `messages` — what the model sees on the next request.
+- `events` — what the browser renders, at token granularity.
+
+Resumption is a cursor, not a protocol. The client reconnects with
+`{resume: lastSeq}`; the DO replays `events WHERE seq > lastSeq` and then
+continues live. Because `seq` is server-authoritative and monotonic, replay is
+idempotent — a client that reconnects three times mid-turn sees each token
+exactly once.
+
+This is also what makes hibernation safe. The DO can be evicted from memory
+between tokens; the WebSocket survives via the Hibernation API and the event
+log survives in SQLite, so waking up is just resuming the cursor.
+
+## Filesystem
+
+Files below the spillover threshold live in the `content` BLOB. Above it, the
+bytes go to R2 under `tenant/<id>/<hash>` and the row keeps only a pointer.
+
+**The threshold is not a guess.** T2.1 measures where DO SQLite actually starts
+rejecting rows, and the constant is set below that with documented margin.
+Write the measurement down — it is the answer to "why that number?".
+
+Three storage locations, and every file is in exactly one at a time:
+
+1. **inline** — SQLite BLOB, the common case
+2. **r2** — object storage, large files
+3. **ephemeral** — per-execution scratch inside the isolate, discarded when the
+   isolate dies. Never persisted. This is where sandbox intermediate state goes.
+
+## Tool surface
+
+Replaces bash. Each tool must be justified by a task in the eval suite; if
+nothing in the suite needs it, cut it.
+
+| Tool | Notes |
+|---|---|
+| `read_file` | offset/limit for large files |
+| `write_file` | routes to inline or R2 by size |
+| `edit_file` | exact string replacement, fails on ambiguity |
+| `list_dir` | |
+| `glob` | our own matcher — no library |
+| `grep` | our own — walks the file table, not a filesystem |
+| `delete_path` | |
+| `run_js` | code mode; see below |
+
+`grep` and `glob` are custom because there is no filesystem to shell out to.
+Know your matching semantics well enough to defend them: which glob syntax is
+supported, whether grep is line- or file-oriented, what the result cap is.
+
+## Code mode
+
+`run_js` takes model-generated TypeScript and runs it in a **fresh V8 isolate
+per call**, created through a Worker Loader binding. The isolate boots in
+milliseconds, runs, returns, and is discarded.
+
+The model writes against an injected context, not against secrets:
+
+```ts
+export default async function (ctx) {
+  const files = await ctx.fs.glob("**/*.csv");
+  const rows = await ctx.fs.read(files[0]);
+  // ...
+  return { summary };
+}
+```
+
+`ctx` is built from **capability stubs** — RPC proxies back to the DO. What the
+sandbox gets:
+
+- `ctx.fs` — scoped to this tenant's file table, tenant id bound at DO
+  construction and not overridable
+- `ctx.http` — outbound fetch against an allowlist, the DO holds any auth
+- `ctx.log` — captured console output
+
+What the sandbox never gets: an API key, a token, a raw R2 binding, a raw
+SQLite handle, or the ability to name a tenant.
+
+**The security property is structural, not textual.** Nothing in the system
+prompt is load-bearing for isolation. If a prompt-injection makes the model
+write hostile code, the code still cannot reach a credential, because no
+credential is in scope. T4.4 tests exactly this.
+
+## Model access
+
+GLM via z.ai's OpenAI-compatible endpoint (already configured locally in
+`~/.pi/agent/`). The agent loop comes from pi's lower layers — the same split
+camelAI used: import the loop and state primitives, skip the layer that assumes
+an operating system.
+
+Keys live in `.dev.vars` locally and Worker secrets in production. Never in the
+isolate.

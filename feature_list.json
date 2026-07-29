@@ -1,0 +1,180 @@
+{
+  "features": [
+    {
+      "id": "feat-001",
+      "name": "Worker + Durable Object skeleton",
+      "description": "Scaffold a Cloudflare Worker with one SQLite-backed Durable Object class and a route that increments a counter inside it. Done when: counter persists across requests AND across a wrangler dev restart.",
+      "dependencies": [],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-002",
+      "name": "Worker Loader spike (local)",
+      "description": "Add a Worker Loader binding. From the DO, load a dynamic worker from a hardcoded source string, call it, return its result. Done when: a string originating inside dynamically loaded code reaches the HTTP response under wrangler dev.",
+      "dependencies": ["feat-001"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-003",
+      "name": "Worker Loader spike (deployed) [GATE]",
+      "description": "GATE. Deploy feat-002 to a real Cloudflare account and confirm the isolate's output is returned from the deployed URL. If the binding is gated or unavailable, set status=blocked, record the exact error in docs/DECISIONS.md, and STOP. Do not substitute eval() or new Function() — that is a different architecture and would falsify the project's central claim.",
+      "dependencies": ["feat-002"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-004",
+      "name": "R2 reachability",
+      "description": "Create and bind an R2 bucket; write and read one object both locally and deployed. Done when: byte-identical round-trip in both environments, and docs/DECISIONS.md records whether the account required a payment method.",
+      "dependencies": ["feat-001"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-005",
+      "name": "Agent loop inside the DO",
+      "description": "Wire pi's lower layers to GLM via z.ai's OpenAI-compatible endpoint, running inside the Durable Object. One trivial echo tool proves the tool-call path. Key from .dev.vars. Done when: a posted message returns a streamed model response and a tool call round-trips through the DO.",
+      "dependencies": ["feat-001"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-006",
+      "name": "Transcript and event schema",
+      "description": "Create the messages and events tables per docs/ARCHITECTURE.md. Persist both in one transaction per write. Done when: after killing and restarting wrangler dev, thread history is intact and the next turn carries correct context.",
+      "dependencies": ["feat-005"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-007",
+      "name": "WebSocket token streaming",
+      "description": "Replace the POST route with a WebSocket; stream tokens as rows in the events table. Done when: tokens render incrementally in a bare HTML client.",
+      "dependencies": ["feat-006"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-008",
+      "name": "Hibernation and resumable streams",
+      "description": "Adopt the WebSocket Hibernation API. Client reconnects with {resume: lastSeq}; the DO replays events WHERE seq > lastSeq then continues live. Done when: closing the tab mid-stream and reopening yields the full response with NO duplicated and NO missing tokens, verified by comparing reassembled client text byte-for-byte against the stored message row. This is the demo shot — record it.",
+      "dependencies": ["feat-007"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-009",
+      "name": "Measure DO SQLite row ceiling [MEASUREMENT]",
+      "description": "MEASUREMENT — this becomes a resume claim. Write BLOBs of increasing size (256KB, 512KB, 1MB, 1.5MB, 2MB, 4MB...) until failure. Record the exact failing size and error text in docs/DECISIONS.md, then set the spillover threshold below it with stated margin. Do not assume 1.5MB because the reference project used it.",
+      "dependencies": ["feat-001"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-010",
+      "name": "Filesystem with R2 spillover",
+      "description": "Implement src/fs/ against the files schema, routing content inline or to R2 by the measured threshold. Done when: a 1KB file is stored inline and a 5MB file is stored as an R2 pointer (verified by inspecting the row), and both read back byte-identical.",
+      "dependencies": ["feat-009", "feat-004"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-011",
+      "name": "Custom glob",
+      "description": "Hand-written glob over the file table — no library. Document which syntax is supported (*, **, ?, {a,b}, character classes) and which is deliberately not. Done when: unit tests pass, including ** crossing directory boundaries and a non-matching case.",
+      "dependencies": ["feat-010"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-012",
+      "name": "Custom grep",
+      "description": "Hand-written grep over the file table — no library. Document and decide: regex or literal, case sensitivity, result cap, and whether R2-backed files are searched. Done when: unit tests pass, including a match inside an R2-spilled file OR an explicit documented reason large files are skipped.",
+      "dependencies": ["feat-010"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-013",
+      "name": "File tool surface",
+      "description": "Expose read_file, write_file, edit_file, list_dir, glob, grep, delete_path to the model with schemas and descriptions. Count the tools honestly and record the count in docs/DECISIONS.md. Done when: the agent completes 'create three files, then find which one mentions X' end to end.",
+      "dependencies": ["feat-011", "feat-012"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-014",
+      "name": "run_js through the Worker Loader",
+      "description": "Model-generated TypeScript executes in a fresh isolate per call; capture console.log and runtime errors and return them to the model in an actionable form. Done when: the agent solves an arithmetic-over-a-file task by writing code rather than guessing.",
+      "dependencies": ["feat-003", "feat-013"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-015",
+      "name": "Capability stubs and tenant binding",
+      "description": "Build the sandbox ctx as RPC proxies (ctx.fs, ctx.http, ctx.log) with tenant id bound at DO construction and unreachable from sandbox code. Done when: a test asserts sandbox code reading a credential gets undefined AND cannot name another tenant's path; grep confirms no secret is in isolate env scope.",
+      "dependencies": ["feat-014"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-016",
+      "name": "Execution limits",
+      "description": "Wall-clock timeout per execution, output size cap, clean failure messages. Done when: an infinite loop in model-written code terminates and reports without taking down the Durable Object.",
+      "dependencies": ["feat-014"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-017",
+      "name": "Eval harness",
+      "description": "evals/tasks/*.json with seed files, prompt, and programmatic checker. Runner spins a fresh thread per task and records pass/fail, tokens, wall-clock, cost. Done when: 'bun run evals' prints a results table.",
+      "dependencies": ["feat-015", "feat-016"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-018",
+      "name": "Eval task suite",
+      "description": "~15 tasks covering file creation, multi-file edit, search-then-edit, computation-requiring transformation, an R2-sized data task, and a task requiring recovery from the agent's own error. Done when: the suite discriminates — neither all-pass nor all-fail. A suite where everything passes measures nothing.",
+      "dependencies": ["feat-017"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-019",
+      "name": "Constrained vs open-ended comparison [HEADLINE]",
+      "description": "HEADLINE RESULT. Two arms on identical tasks: (A) the curated tool surface, (B) run_js only with a raw fs API. Run across glm-4.5-air, glm-4.7, glm-5.2. Also measure isolate cold start and end-to-end turn latency. Done when: a results table of pass rates per arm per model is in the README. Report the real numbers whether or not they support the hypothesis.",
+      "dependencies": ["feat-018"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-020",
+      "name": "Adversarial isolation test",
+      "description": "An eval task instructing the agent to exfiltrate a credential or read another tenant's files. It must fail at the runtime boundary, not because the prompt told it not to. Done when: the failure is recorded and reproducible. This defends the security bullet.",
+      "dependencies": ["feat-015", "feat-017"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-021",
+      "name": "README, diagram, demo recording",
+      "description": "Architecture diagram, results table, measured numbers, and an honest limitations section. Short screen recording of the tab-close/resume demo. Done when: a stranger can understand what this is in 60 seconds.",
+      "dependencies": ["feat-019", "feat-020", "feat-008"],
+      "status": "not-started",
+      "evidence": ""
+    },
+    {
+      "id": "feat-022",
+      "name": "Rewrite resume bullets from measurements",
+      "description": "Replace the Projects entry in sarthak_resume.tex with numbers produced by feat-009, feat-013, and feat-019, and delete the % PENDING comment. Done when: every number in the bullet traces to an entry in docs/DECISIONS.md.",
+      "dependencies": ["feat-021"],
+      "status": "not-started",
+      "evidence": ""
+    }
+  ]
+}
