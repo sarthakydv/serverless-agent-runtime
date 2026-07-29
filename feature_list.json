@@ -5,8 +5,8 @@
       "name": "Worker + Durable Object skeleton",
       "description": "Scaffold a Cloudflare Worker with one SQLite-backed Durable Object class and a route that increments a counter inside it. Done when: counter persists across requests AND across a wrangler dev restart.",
       "dependencies": [],
-      "status": "not-started",
-      "evidence": ""
+      "status": "done",
+      "evidence": "wrangler 4.115.0, bun 1.2.15. `bun run typecheck` clean; `bun test` 4 pass / 0 fail.\n\nSession 1 (wrangler dev --port 8787):\n  $ curl -s localhost:8787/thread/demo/bump  -> {\"thread\":\"demo\",\"tenant\":\"demo\",\"count\":1}\n  $ curl -s localhost:8787/thread/demo/bump  -> {\"thread\":\"demo\",\"tenant\":\"demo\",\"count\":2}\n  $ curl -s localhost:8787/thread/demo/bump  -> {\"thread\":\"demo\",\"tenant\":\"demo\",\"count\":3}\n  $ curl -s localhost:8787/thread/demo/count -> {\"thread\":\"demo\",\"tenant\":\"demo\",\"count\":3}\n  $ curl -s localhost:8787/thread/other/count -> {\"thread\":\"other\",\"tenant\":\"other\",\"count\":0}  (separate DO instance, isolated)\n\n  $ pkill -f 'wrangler dev --port 8787'\n  $ curl -s -m 2 localhost:8787/health -> server is down (expected)\n\nSession 2 (fresh wrangler dev, same .wrangler/state):\n  $ curl -s localhost:8787/thread/demo/count -> {\"thread\":\"demo\",\"tenant\":\"demo\",\"count\":3}   <- survived restart\n  $ curl -s localhost:8787/thread/demo/bump  -> {\"thread\":\"demo\",\"tenant\":\"demo\",\"count\":4}\n\nCounter is a row in the DO's own SQLite (`meta` table), not KV storage. tenantId is captured in the DO constructor from ctx.id.name."
     },
     {
       "id": "feat-002",

@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "serverless-agent-runtime",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-29",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AGENT_THREAD",
+        "class_name": "AgentThread"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AgentThread"]
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}
