@@ -11,6 +11,13 @@
       }
     ]
   },
+  // Code mode. Every run_js call creates a fresh V8 isolate through this
+  // binding. Deliberately not eval()/new Function() — see AGENTS.md.
+  "worker_loaders": [
+    {
+      "binding": "LOADER"
+    }
+  ],
   "migrations": [
     {
       "tag": "v1",

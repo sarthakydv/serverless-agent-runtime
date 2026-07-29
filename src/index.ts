@@ -22,6 +22,16 @@ export default {
         const stub = env.AGENT_THREAD.get(
           env.AGENT_THREAD.idFromName(route.threadId),
         );
+
+        if (route.action === "spike") {
+          const spike = await stub.spike();
+          return json({
+            thread: route.threadId,
+            isolate: spike.isolate,
+            elapsedMs: spike.elapsedMs,
+          });
+        }
+
         const count =
           route.action === "bump" ? await stub.bump() : await stub.count();
         return json({
@@ -33,7 +43,10 @@ export default {
 
       case "not-found":
         return json(
-          { error: "not found", routes: ["/health", "/thread/:id/(bump|count)"] },
+          {
+            error: "not found",
+            routes: ["/health", "/thread/:id/(bump|count|spike)"],
+          },
           404,
         );
     }

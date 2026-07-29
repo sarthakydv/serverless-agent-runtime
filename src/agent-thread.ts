@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
+import { runSpike, type SpikeResult } from "./isolate";
 
 /**
  * One Durable Object per conversation thread. Its SQLite database is the whole
@@ -52,5 +53,14 @@ export class AgentThread extends DurableObject<Env> {
   /** The tenant identity this instance is bound to. */
   tenant(): string {
     return this.tenantId;
+  }
+
+  /**
+   * Load a dynamic worker from source and call it. The isolate is created from
+   * inside the DO — the DO is the capability host, so this is where code mode
+   * has to originate.
+   */
+  spike(): Promise<SpikeResult> {
+    return runSpike(this.env.LOADER);
   }
 }

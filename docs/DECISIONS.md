@@ -48,3 +48,39 @@ across restarts with no `--persist-to` flag needed, so local development can
 rely on durable state. The counter lives in a real SQLite table (`meta`), not
 in the KV-style storage API, so this also confirms the SQLite backend is
 actually enabled by the `new_sqlite_classes` migration.
+
+## 2026-07-30 — Worker Loader works locally (feat-002, T0.2)
+
+**Ran:** added `"worker_loaders": [{ "binding": "LOADER" }]` to
+`wrangler.jsonc`, then `bunx wrangler dev` and three consecutive
+`GET /thread/demo/spike`.
+**Got:** wrangler listed `env.LOADER  Worker Loader  local` among the bindings,
+and each call returned
+
+```
+{"message":"hello from an isolate","callsInThisIsolate":1,"envKeys":[],
+ "requestUrl":"https://isolate.invalid/"}
+```
+
+**Concluded:** the binding is available in wrangler 4.115.0 local dev with **no
+experimental or beta flag** in the config. Three things this actually proves,
+beyond "it ran":
+
+- `"hello from an isolate"` is a literal that appears nowhere except inside
+  `SPIKE_MODULE`, so the string genuinely originated in dynamically loaded code.
+- `callsInThisIsolate` counts against the isolate's own `globalThis` and read
+  `1` on all three calls, so `LOADER.get(null, …)` returns a **fresh isolate per
+  call** rather than a cached one. That is the property the architecture claim
+  rests on, and it is now measured rather than assumed.
+- `envKeys` was `[]`, so the isolate is handed no bindings and no secrets.
+
+## 2026-07-30 — Preliminary local isolate round-trip time (feat-002)
+
+**Ran:** the same three `/thread/demo/spike` calls; `elapsedMs` is measured
+inside the DO from `LOADER.get()` to the parsed response.
+**Got:** 2 ms, 1 ms, 1 ms.
+**Concluded:** **Not a resume number.** This is local `workerd` on an M-series
+Mac with n=3 and millisecond resolution — it establishes only that isolate
+creation is not on a "hundreds of milliseconds" order. The real cold-start
+figure is owed by T4.3, measured against deployed Workers with a proper sample
+size. Do not quote 1–2 ms anywhere.

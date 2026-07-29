@@ -5,8 +5,16 @@
  */
 export type Route =
   | { kind: "health" }
-  | { kind: "thread"; threadId: string; action: "bump" | "count" }
+  | { kind: "thread"; threadId: string; action: ThreadAction }
   | { kind: "not-found" };
+
+export type ThreadAction = (typeof THREAD_ACTIONS)[number];
+
+const THREAD_ACTIONS = ["bump", "count", "spike"] as const;
+
+function isThreadAction(value: string): value is ThreadAction {
+  return (THREAD_ACTIONS as readonly string[]).includes(value);
+}
 
 export function parseRoute(pathname: string): Route {
   const parts = pathname.split("/").filter((p) => p.length > 0);
@@ -15,11 +23,11 @@ export function parseRoute(pathname: string): Route {
     return { kind: "health" };
   }
 
-  // /thread/:id/(bump|count)
+  // /thread/:id/(bump|count|spike)
   if (parts.length === 3 && parts[0] === "thread") {
     const threadId = parts[1]!;
     const action = parts[2]!;
-    if (threadId.length > 0 && (action === "bump" || action === "count")) {
+    if (threadId.length > 0 && isThreadAction(action)) {
       return { kind: "thread", threadId, action };
     }
   }
