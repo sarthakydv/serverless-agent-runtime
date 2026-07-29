@@ -84,3 +84,71 @@ Mac with n=3 and millisecond resolution — it establishes only that isolate
 creation is not on a "hundreds of milliseconds" order. The real cold-start
 figure is owed by T4.3, measured against deployed Workers with a proper sample
 size. Do not quote 1–2 ms anywhere.
+
+## 2026-07-30 — ⚠️ GATE: Worker Loaders require a paid Workers plan (feat-003, T0.3)
+
+**Ran:** `bunx wrangler deploy --temporary` with
+`"worker_loaders": [{ "binding": "LOADER" }]` in `wrangler.jsonc`. No
+Cloudflare credentials were on the machine, so this went to a fresh temporary
+preview account (`Alluring Dinner`, account id `8e2b40d2…`), which starts on the
+**free** plan.
+
+**Got:** the bundle uploaded and wrangler listed both bindings, then the API
+rejected the script:
+
+```
+Your Worker has access to the following bindings:
+Binding                             Resource
+env.AGENT_THREAD (AgentThread)      Durable Object
+env.LOADER                          Worker Loader
+
+✘ [ERROR] A request to the Cloudflare API
+  (/accounts/8e2b40d26af2cfef0c1f7a067923cf72/workers/scripts/serverless-agent-runtime)
+  failed.
+
+  In order to use Dynamic Workers, you must switch to a paid plan at
+  https://dash.cloudflare.com/8e2b40d26af2cfef0c1f7a067923cf72/workers/plans.
+  [code: 10195]
+```
+
+**Control, to isolate the cause:** the same commit, same account, same command,
+with only the `worker_loaders` block removed from `wrangler.jsonc`:
+
+```
+Your Worker has access to the following bindings:
+Binding                             Resource
+env.AGENT_THREAD (AgentThread)      Durable Object
+
+Uploaded serverless-agent-runtime (3.75 sec)
+Deployed serverless-agent-runtime triggers (2.80 sec)
+  https://serverless-agent-runtime.alluring-dinner.workers.dev
+Current Version ID: bd6f4c09-85ae-4038-bda0-29633e4d3f1e
+```
+
+**Concluded:**
+
+- The blocker is **the Worker Loader binding specifically**. Removing it is the
+  only difference between a rejected deploy and an accepted one, so it is not
+  the Durable Object, not the SQLite migration, and not the account being
+  temporary.
+- It is a **billing gate, not a beta gate**. The error names a plan, not an
+  allowlist or a closed beta, so there is nothing to request access to — the
+  fix is Workers Paid ($5/mo). Worker Loaders work fine in local `wrangler dev`
+  on no plan at all (feat-002), which is consistent with a billing check that
+  lives in the deploy API rather than in the runtime.
+- **This falsifies a planning assumption.** `progress.md` recorded "No
+  Containers, so Workers Paid is not required by the architecture." That is now
+  wrong: Workers Paid is required by the architecture, via Worker Loaders. The
+  project's true floor is $5/mo, not $0.
+- Per AGENTS.md, feat-003 is set to `blocked` and **no substitute was made**.
+  `eval()` / `new Function()` would have made the deploy go green while
+  falsifying the central claim, so they were not used.
+
+**Not verified:** whether the control Worker actually *serves* traffic. Requests
+to `https://serverless-agent-runtime.alluring-dinner.workers.dev` returned
+Cloudflare edge errors `1042`, `1104`, and `1101` rather than the Worker's own
+JSON. That is a property of temporary preview accounts and was not chased down,
+because it does not bear on the gate — the gate failed at upload, before any
+request was ever made. **The "deployed Worker Loader returns the isolate's
+string" check has therefore not passed, and no deployed round-trip number
+exists yet.**
