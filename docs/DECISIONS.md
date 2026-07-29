@@ -244,3 +244,64 @@ does not obviously apply to it, but the free plan's 10 ms CPU-per-invocation
 limit has not been tested against a streaming agent turn. If the $5 is declined,
 that is the question to answer next, and it is a real experiment, not an
 assumption.
+
+## 2026-07-30 — pi's lower layers bundle for workerd (feat-005 de-risk)
+
+**Ran:** installed `@earendil-works/pi-agent-core@0.82.1` and
+`@earendil-works/pi-ai@0.82.1`, then bundled three throwaway probe entrypoints
+with `bunx wrangler deploy <probe> --dry-run --outdir …`.
+
+**Got:**
+
+| Probe | Import | Result |
+|---|---|---|
+| A | `{ agentLoop } from "@earendil-works/pi-agent-core"` | **599.87 KiB / 103.27 KiB gzip** |
+| B | `* as ai from "@earendil-works/pi-ai"` | **558.94 KiB / 92.52 KiB gzip** |
+| C | `* as api from "@earendil-works/pi-ai/api/openai-completions"` | **347.61 KiB / 69.50 KiB gzip**, one warning |
+
+Probe C's warning:
+
+```
+▲ [WARNING] The package "node:fs" wasn't found on the file system but is built into node.
+  Imported from:
+   - node_modules/@earendil-works/pi-ai/dist/utils/provider-env.js
+```
+
+Adding `"compatibility_flags": ["nodejs_compat"]` cleared it; probe C then
+bundled at 347.44 KiB / 69.44 KiB with no warnings.
+
+**Concluded — the risk logged in `progress.md` ("pi's lower layers may assume
+more of an OS than expected") is resolved in our favour, and the fallback is not
+needed:**
+
+- Both lower-layer packages bundle for `workerd` with no shimming beyond the
+  stock `nodejs_compat` flag. The "built on pi" detail in the resume survives.
+- **The heavy provider SDKs are not pulled in.** `pi-ai` depends on
+  `@aws-sdk/client-bedrock-runtime`, `@google/genai`, `@mistralai/mistralai` and
+  the proxy-agents, which would not have bundled — but `dist/api/lazy.js` wraps
+  every provider in `lazyApi(() => import(…))`, so the barrel only carries
+  stubs. That is why probe B is smaller than probe A despite the dependency list.
+- The OS assumption is **one module**, `pi-ai/dist/utils/provider-env.js`,
+  reading proxy/env config from disk. `nodejs_compat` is normal Workers
+  configuration, not a substituted architecture.
+- pi splits at exactly the boundary AGENTS.md predicted:
+  `@earendil-works/pi-agent-core` exports `.` (portable) and `./node`
+  (OS-bound) as separate subpaths. Import `.`, never `./node`. The
+  `pi-coding-agent` top layer is the OS-bound one — all of its shipped SDK
+  examples use `process.cwd()` and an agent dir on disk, so **do not build on
+  `createAgentSession`**; use the `Agent` class from `pi-agent-core` with our
+  own `streamFn`.
+- Bundle headroom is not a concern: 103 KiB gzip against a 3 MB (free) /
+  10 MB (paid) Worker limit.
+
+**Not yet done for feat-005:** the actual loop. Remaining work is the `streamFn`
+built on `pi-ai`'s `openai-completions` `stream()` pointed at
+`https://api.z.ai/api/coding/paas/v4`, an `echo` `AgentTool`, and the POST route
+that proves a streamed response plus a tool round-trip. No model call has been
+made from inside the DO yet.
+
+**Models available** via `~/.pi/agent/models-store.json`, all
+`api: "openai-completions"` on that base URL: `glm-4.5-air` (131 K ctx),
+`glm-4.7` (204 K), `glm-5-turbo` (200 K), `glm-5.1` (200 K), `glm-5.2` (1 M),
+`glm-5v-turbo` (200 K). Note feat-019 names `glm-4.5-air`, `glm-4.7`, `glm-5.2`
+— all three exist.

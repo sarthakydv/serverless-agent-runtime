@@ -3,6 +3,11 @@
   "name": "serverless-agent-runtime",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-29",
+  // pi's lower layers reach for node:fs in exactly one place
+  // (pi-ai/dist/utils/provider-env.js, which reads proxy/env config from disk).
+  // nodejs_compat satisfies it. This is stock Workers configuration, not a
+  // substitute architecture.
+  "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [
       {
