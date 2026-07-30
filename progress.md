@@ -253,13 +253,15 @@ where the isolate stops being a spike and starts being code mode.
    model reaching for glob syntax this refuses, or writing `case_insensitive`,
    that is an argument for changing the contract **on purpose** — recorded in
    `docs/DECISIONS.md`, not patched quietly.
-4. **`done.text` is the last assistant message, not the turn.** Any turn with a
-   tool call has at least two assistant messages, so a client accumulating text
-   deltas across the whole turn will not match `done.text` — 355 chars against
-   323 in feat-013's exercise, the difference being exactly the preamble that
-   preceded the tool calls. feat-007's and feat-008's byte-identical results
-   were on single-message turns and stand as made. **feat-021's demo recording
-   needs to know this**, because a tool-using turn will look like a mismatch.
+4. **`done.text` is the last assistant message, not the turn.** A tool-using
+   turn has ≥2 assistant messages and `done.text` carries only the last one's
+   text, so a client accumulating deltas across the turn matches it **only when
+   no earlier assistant message emitted text** — 355 chars against 323 in
+   feat-013's exercise, the difference being exactly the preamble before the
+   tool calls. feat-007's turn had a tool call too and *was* byte-identical at
+   815 chars, because its first assistant message was tool-call-only; that
+   result stands as recorded. The trigger is a preamble, not a tool call.
+   **feat-021's demo recording needs to know this.**
 5. **Verify deployed, not locally.** Unchanged and still the one process trap.
    feat-013 discharged the standing caveat on feat-011 and feat-012 — glob and
    grep have now run on workerd — and it found the batching race only because

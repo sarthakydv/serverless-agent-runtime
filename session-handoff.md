@@ -126,12 +126,16 @@ validation, and feat-018 is where a real answer comes from.
 - **`edit_file` refuses a file that is not valid UTF-8**, even though
   `read_file` will read it. Writing the decoded string back would replace
   undecodable bytes with U+FFFD — an edit to a line nobody asked about.
-- **`done.text` is the last assistant message, not the turn.** Any turn with a
-  tool call has ≥2 assistant messages, so text deltas accumulated across a turn
-  will not equal `done.text` — 355 chars vs 323 in feat-013's exercise, the
+- **`done.text` is the last assistant message, not the turn.** A tool-using turn
+  has ≥2 assistant messages and `done.text` is only the last one's text, so
+  deltas accumulated across a turn equal it **only when no earlier assistant
+  message emitted text** — 355 vs 323 chars in feat-013's exercise, the
   difference being exactly the 32-character preamble before the tool calls.
-  feat-007's and feat-008's byte-identical results were on single-message turns
-  and stand as made. **Whoever records feat-021's demo needs to know this.**
+  feat-007's turn contained a tool call as well and *was* byte-identical at 815
+  chars, because its first assistant message carried the tool call and no text.
+  The trigger is a preamble, not a tool call, and feat-007's and feat-008's
+  results stand as recorded. **Whoever records feat-021's demo needs to know
+  this.**
 
 ### Acceptance, and how it avoids trusting the model
 

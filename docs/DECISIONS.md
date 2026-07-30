@@ -3192,12 +3192,16 @@ Whole suite after the feature: `bun run typecheck` clean, `bun test` **230 pass 
   the tool calls *within one turn*. Two turns on one thread cannot overlap
   (`turnInFlight`), but nothing here makes `FileStore` itself concurrency-safe,
   and feat-014's isolates will be able to call into it.
-- **`done.text` is the last assistant message, not the turn.** Any turn with a
-  tool call has at least two assistant messages, so a client accumulating text
-  deltas across the whole turn will *not* match `done.text` — measured here as
+- **`done.text` is the last assistant message, not the turn.** A tool-using turn
+  has at least two assistant messages, and `done.text` carries only the last
+  one's text. So a client accumulating text deltas across the whole turn matches
+  it **only when no earlier assistant message emitted text** — measured here as
   355 chars of deltas against 323 of `done.text`, the difference being exactly
   the 32-character preamble "I'll execute each step in order:" that preceded the
-  tool calls. feat-007 and feat-008 compared them on single-message turns and
-  found them byte-identical, and both claims stand as made. Whoever records the
-  feat-021 demo should know the two fields stop agreeing the moment a tool is
-  called.
+  tool calls. **feat-007's turn also contained a tool call** (`message rows: [(1,
+  'user'), (2, 'assistant'), (3, 'toolResult'), (4, 'assistant')]`) and *was*
+  byte-identical at 815 chars, because that first assistant message emitted no
+  text at all — only the tool call. So the trigger is a preamble, not a tool
+  call, and feat-007's and feat-008's results stand exactly as recorded. Whoever
+  records the feat-021 demo should know the two fields can disagree, and by
+  how much.
