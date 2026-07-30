@@ -2,10 +2,11 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-30 (session 8)
-**Active Feature:** none — feat-010 closed. **M0 + M1 done; M2 half done.**
-**Next Feature:** feat-011 (custom glob) or feat-012 (custom grep) — both depend
-only on feat-010, which is done. Both sit on `FileStore` in `src/fs/store.ts`.
+**Last Updated:** 2026-07-31 (session 9)
+**Active Feature:** none — feat-011 closed. **M0 + M1 done; M2 three of five.**
+**Next Feature:** feat-012 (custom grep) — depends only on feat-010, which is
+done. It sits on `FileStore` in `src/fs/store.ts`: walk `fs.stats()`, call
+`fs.read(path)`. feat-013 then needs both it and feat-011.
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -140,6 +141,26 @@ only on feat-010, which is done. Both sit on `FileStore` in `src/fs/store.ts`.
       1024-byte path — was written for real and commits at ≈1 049 635 B of
       payload. Zero model tokens.
 
+- [x] **feat-011 — custom glob.** `src/fs/glob.ts`, hand-written, **no library**
+      — it imports only `./paths` and `./store`, `package.json` has no matcher
+      dependency, and no such package is in `node_modules` even transitively.
+      **Path semantics are feat-010's:** the pattern goes through
+      `normalizePath` exactly as a path does, so there is one set of path rules
+      in the repo and not two. Supported: `*`, `**` (the only thing that crosses
+      `/`, and only as a whole segment), `?` (one Unicode **code point**),
+      `{a,b}` (nests, may contain `/`), and character classes with `!`/`^`
+      negation and the POSIX `]`-first / `-`-last literals. **Deliberately not
+      supported, each with a reason and a test pinning what happens instead:**
+      backslash escapes (use `[*]`), `!` negation, extglob, `[[:alpha:]]`,
+      `{1..5}`, case-insensitivity, the dotfile rule (**not** copied — hiding
+      `.env` from `*` is the wrong-but-plausible failure this feature exists to
+      avoid), implicit recursion, partial-segment `**`, `~`. Both halves are in
+      `docs/DECISIONS.md`. `test/glob.test.ts`: **50 pass / 0 fail / 183
+      expect()**, including five tests for `**` across directory boundaries and
+      a non-matching case returning `[]` against seven real rows, plus a block
+      running `glob()` over a real `FileStore` where an R2-spilled file matches
+      identically to an inline one. Zero model tokens.
+
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
       with this project is Dynamic Workers (1,000 unique/mo included, then
@@ -149,18 +170,20 @@ only on feat-010, which is done. Both sit on `FileStore` in `src/fs/store.ts`.
 
 ### What's In Progress
 
-- Nothing. feat-010 closed; no feature is `in-progress`.
+- Nothing. feat-011 closed; no feature is `in-progress`.
 
 ### What's Next
 
-1. **feat-011 (glob) and feat-012 (grep)** — hand-written, no library,
-   documented syntax, one at a time. Both sit on `FileStore`: glob filters
-   `fs.stats()` (every row, ordered by path), grep walks `fs.stats()` and calls
-   `fs.read(path)`. **Neither should learn whether a file is inline or in R2** —
-   `read()` hides that deliberately, and a search that branched on `storage`
-   would put the routing decision in two places. feat-012 does have one honest
-   question to answer and record: whether to search R2-backed files at all, or
-   skip them with a stated reason.
+1. **feat-012 (grep)** — hand-written, no library, documented behaviour. It
+   walks `fs.stats()` and calls `fs.read(path)`. **It should not learn whether a
+   file is inline or in R2** — `read()` hides that deliberately, and a search
+   that branched on `storage` would put the routing decision in two places
+   (feat-011 held this line; a test asserts a spilled file globs like an inline
+   one). feat-012 does have one honest question to answer and record: whether to
+   search R2-backed files at all, or skip them with a stated reason. Its
+   equivalent of feat-011's deliverable is the same shape — decide and **write
+   down** regex vs literal, case sensitivity, and the result cap, including what
+   is deliberately not supported.
 2. **feat-013 wires the tool surface** and owes an honest tool count in
    `docs/DECISIONS.md`.
 3. **Verify deployed, not locally.** Unchanged and still the one process trap.
@@ -254,6 +277,21 @@ only on feat-010, which is done. Both sit on `FileStore` in `src/fs/store.ts`.
 - **No substitute for the Worker Loader.** `eval()` / `new Function()` were not
   used to route around the gate. They would have made the deploy succeed while
   making the architecture claim false, which AGENTS.md rules out explicitly.
+
+## Files Modified — session 9 (feat-011)
+
+- **Added:** `src/fs/glob.ts` (the matcher — brace expansion, segment/token
+  compilation, two levels of the same backtracking loop, and `glob()` over
+  `FileStore.stats()`), `test/glob.test.ts` (50 tests).
+- **Changed:** `src/fs/index.ts` (exports `compileGlob`, `matchGlob`, `glob`,
+  `expandBraces`, `MAX_BRACE_EXPANSIONS` and the three types),
+  `docs/DECISIONS.md` (feat-011 entry — the supported table, the exclusion table
+  with a reason per row, and the acceptance run), `feature_list.json` (feat-011
+  `done`, evidence), this file, `session-handoff.md`.
+- **Not touched, deliberately:** `src/fs/store.ts`, `src/fs/paths.ts` and every
+  route. Glob is a filter over `stats()`, not a change to the filesystem, and
+  feat-010's tested code did not need to move for it. No new route either —
+  exposing this is feat-013's job.
 
 ## Files Modified — session 8 (feat-010)
 
@@ -377,6 +415,15 @@ only on feat-010, which is done. Both sit on `FileStore` in `src/fs/store.ts`.
       four payload digests identical in every environment. The threshold from
       both sides: exactly 1 MiB inline under a 1024-byte path, 1 MiB + 1 B to R2.
       Zero model tokens.
+- [x] feat-011 — custom glob, unit tests only (no measurement, nothing
+      deployed). `bun test test/glob.test.ts` → **50 pass / 0 fail / 183
+      expect()**. `**` across directory boundaries: five tests, matching at
+      depth 0/1/4, mid-pattern, two globstars backtracking against each other,
+      and over real rows. Non-matching case: `/**` + `/*.rs`, `/nope/**`,
+      `/src/lib/[0-9]*.ts` and `/src/index.tsx` each return `[]` against a store
+      of seven real files. Thirteen more tests pin the behaviour of each
+      **deliberately unsupported** construct. Whole suite 122 pass / 0 fail
+      (was 72).
 - [x] feat-009 — **deployed** DO SQLite BLOB ceiling: largest accepted
       **2 199 994 B**, **2 199 995 B** rejected with
       `string or blob too big: SQLITE_TOOBIG`; boundary sharp to one byte,

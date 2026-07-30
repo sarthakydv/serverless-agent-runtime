@@ -14,6 +14,17 @@ export {
 } from "./limits";
 export { ancestorsOf, FsError, normalizePath, parentOf } from "./paths";
 export {
+  compileGlob,
+  expandBraces,
+  glob,
+  matchGlob,
+  MAX_BRACE_EXPANSIONS,
+  type GlobKind,
+  type GlobMatcher,
+  type GlobOptions,
+  type GlobSource,
+} from "./glob";
+export {
   FileStore,
   subtreeBounds,
   toBytes,

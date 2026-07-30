@@ -5,7 +5,7 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0 and M1 are complete, and M2 is half done.**
+- **Current status:** **M0 and M1 are complete; M2 is three tasks of five.**
   The agent loop runs inside the DO (feat-005), the conversation persists in its
   SQLite and survives a restart (feat-006), tokens stream over a WebSocket into
   a bare HTML client against the deployed Worker (feat-007), and the stream
@@ -13,8 +13,10 @@
   round-trips byte-identical locally and deployed (feat-004), the DO SQLite BLOB
   ceiling has been measured deployed (feat-009), and **the filesystem is built
   on that number** (feat-010): 1 KB inline, 5 MB an R2 pointer, both
-  byte-identical, deployed. **Next is feat-011 (glob) or feat-012 (grep)** —
-  hand-written, no library, one at a time.
+  byte-identical, deployed. **feat-011 is done** — a hand-written glob over the
+  file table, with the supported *and* the deliberately-unsupported syntax
+  written down in `docs/DECISIONS.md`. **Next is feat-012 (grep)** —
+  hand-written, no library; feat-013 needs it and feat-011 both.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
   version `db29dbc2-9dcc-4a49-bed1-8470ef1c9e43`. Every route except `/health`
@@ -47,6 +49,61 @@
 | feat-008 Hibernation + resume | **done** | resume byte-for-byte across a killed socket; eviction proved separately at ~10 s idle |
 | feat-009 SQLite row ceiling `[MEASUREMENT]` | **done** | 2 199 994 B ok / 2 199 995 B `SQLITE_TOOBIG`; threshold **1 MiB** |
 | feat-010 Filesystem with R2 spillover | **done** | 1 KB inline, 5 MB an R2 pointer, both byte-identical; deployed, 19/19 |
+| feat-011 Custom glob | **done** | hand-written matcher, both halves of the syntax documented; 50 tests, `**` across boundaries + a non-match |
+
+## feat-011 — the glob, and the contract it just fixed
+
+`src/fs/glob.ts`. Hand-written, no library — it imports only `./paths` and
+`./store`, `package.json` has no matcher dependency, and no matcher package is
+in `node_modules` even transitively. Nothing was deployed and nothing was
+measured; what this feature produced is a **documented contract**, and
+`docs/DECISIONS.md` carries both halves of it in two tables.
+
+### The three things not to unpick
+
+1. **The pattern goes through `normalizePath`, exactly as a path does.** Nothing
+   in `glob.ts` splits, joins, resolves or validates a path itself. One set of
+   path semantics in the repo, not two — a matcher that disagreed with `stat()`
+   about which string names a file would return results that read as plausible
+   and are wrong. A relative pattern is joined to the `from` option (default
+   `/`) and normalized; the same join.
+2. **The exclusion list is a design decision, not a TODO.** Backslash escapes,
+   `!` negation, extglob, `[[:alpha:]]`, `{1..5}`, case-insensitivity, the
+   dotfile rule, implicit recursion, partial-segment `**`, `~`. Each has a
+   reason in `docs/DECISIONS.md` and a test asserting what happens instead. If
+   feat-013 finds the model reaching for one of them, that is an argument for
+   **changing the contract on purpose** — edit both the table and the test —
+   not for quietly adding syntax.
+3. **No result cap, deliberately.** A truncated glob is not a smaller answer, it
+   is a wrong one. If feat-013 needs a cap it belongs at the tool layer where the
+   truncation can be *reported* to the model.
+
+### The surface feat-013 will call
+
+```
+glob(source, pattern, { from = "/", kind = "file" | "dir" | "any" }) → FileStat[]
+compileGlob(pattern, { from }) → { pattern, expansions, base, test(path) }
+matchGlob(pattern, path, { from }) → boolean
+```
+
+`source` is anything with `stats()`, so `FileStore` fits and a test double fits.
+Directories are excluded by default (they are rows here too). Only three things
+throw `FsError`: a pattern `normalizePath` rejects, a brace expansion past 256,
+and a reversed class range `[z-a]`.
+
+### Two behaviours that will look surprising if you meet them cold
+
+- **`/src/**` matches `/src` itself.** `**` is zero-or-more segments everywhere,
+  with no special case at the end. `/src/` + `**` + `/*` is the spelling for
+  "under `/src`, excluding `/src`".
+- **A `{`, `}` or `,` inside a character class is still seen by the brace
+  scanner**, because expansion runs before classes are parsed. Alone the escape
+  hatch works (`[{]` is a literal `{`); combined with a real group in the same
+  pattern it splits inside the class. Pinned by a test. The fix would be two
+  parsers that must agree about the same characters.
+
+Suite after this feature: `bun test` **122 pass / 0 fail / 439 expect()** across
+8 files; `test/glob.test.ts` is 50 of them. Zero model tokens.
 
 ## feat-010 — the filesystem, and what it does with feat-009's number
 
@@ -791,18 +848,17 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 
 ## Recommended Next Step
 
-**feat-011 (custom glob)** or **feat-012 (custom grep)** — one at a time, both
-depend only on feat-010 and nothing else. Both are hand-written on purpose (see
-AGENTS.md: they exist because there is no filesystem to shell out to) and both
-sit on `FileStore` in `src/fs/store.ts`: glob filters `fs.stats()`, grep walks
-`fs.stats()` and calls `fs.read(path)`. Do not reach past that API into SQL, and
-do not branch on `storage` — `read()` hides inline-vs-R2 deliberately.
+**feat-012 (custom grep)** — it depends only on feat-010, and feat-013 is
+blocked on it. Hand-written on purpose (see AGENTS.md: `grep` and `glob` exist
+because there is no filesystem to shell out to). It sits on `FileStore` in
+`src/fs/store.ts`: walk `fs.stats()`, call `fs.read(path)`. Do not reach past
+that API into SQL, and do not branch on `storage` — `read()` hides inline-vs-R2
+deliberately, and feat-011 held that line (a test asserts a spilled file globs
+identically to an inline one).
 
-Each owes a documented decision, not just tests:
+It owes a documented decision, not just tests — the same shape feat-011
+delivered, so copy that entry's structure:
 
-- **feat-011:** which glob syntax is supported (`*`, `**`, `?`, `{a,b}`,
-  character classes) and which is deliberately not. Tests must include `**`
-  crossing directory boundaries and a non-matching case.
 - **feat-012:** regex or literal, case sensitivity, result cap, and **whether
   R2-backed files are searched** — either a match inside a spilled file, or an
   explicit written reason large files are skipped. Note that a 5 MB spilled file

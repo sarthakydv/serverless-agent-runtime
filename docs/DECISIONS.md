@@ -2252,3 +2252,262 @@ files of work and is not a benchmark); no multipart or ranged R2 reads (a 5 MB
 would need a different read path); no eviction interaction (the DO was warm
 throughout); and the deployed row inspection is our own SELECT — the
 engine-level `typeof(content)` cross-check was taken locally.
+
+---
+
+## 2026-07-31 — Custom glob: the syntax it supports, and the syntax it refuses to (feat-011, T2.3)
+
+**Why this entry exists, and why it is mostly prose rather than a number.**
+feat-011 produces no measurement — nothing here is timed, sized or benchmarked,
+and nothing in it belongs on a resume as a number. What it produces is a
+*contract*. feat-013 hands this matcher to the model as its view of the
+filesystem, so every question the matcher answers wrongly becomes a file the
+agent believes does not exist. "Not supported" written down here is a design
+decision; "not supported" discovered later by feat-013 is a bug. Both halves are
+therefore written out below, with a reason per exclusion, and every line of both
+halves is pinned by a test in `test/glob.test.ts`.
+
+**Hand-written, and checkable.** `src/fs/glob.ts` imports exactly two things:
+`FsError`/`normalizePath` from `./paths` and `subtreeBounds`/`FileStat` from
+`./store`. `package.json` has no matcher dependency, and
+
+```
+$ find node_modules -maxdepth 3 -type d \( -name minimatch -o -name picomatch \
+    -o -name micromatch -o -name fast-glob -o -name glob -o -name globby \
+    -o -name braces -o -name nanomatch \)
+(no output)
+```
+
+— no such package is present even transitively. AGENTS.md marks `glob` and
+`grep` hand-written on purpose: there is no filesystem to shell out to, the
+`files` table *is* the filesystem, and writing the matcher is the point.
+
+### Path semantics are feat-010's, not a second set
+
+Both the pattern and the path under test go through `normalizePath` before
+anything else happens. Nothing in `glob.ts` splits, joins, resolves or validates
+a path itself. A pattern is therefore subject to exactly the rules a path is:
+absolute, `.` and `..` resolved, escaping the root refused, control characters
+refused, 1024 UTF-8 bytes maximum. A relative pattern is joined to the `from`
+option (default `/`) and normalized — the same join, not a second one.
+
+This was the first decision made and it is the load-bearing one. Two path
+semantics in one repo is a bug waiting for a slow day: a matcher that disagreed
+with `stat()` about which string names a file would produce results that read as
+plausible and are wrong.
+
+The one consequence worth stating: normalization runs **once, before brace
+expansion**, so an alternative that introduces a `..` segment (`/a/{b,..}/c` →
+`/a/../c`) keeps it as a literal segment name. It is inert — no stored path can
+contain a `..` segment, because `normalizePath` resolved it away on write — so
+that alternative matches nothing. It cannot reach outside the table.
+
+### SUPPORTED
+
+| Syntax | Meaning here |
+|---|---|
+| `*` | any run of characters, **inside one segment**; matches the empty run; matches a leading dot |
+| `**` | zero or more whole segments — **the only construct that crosses `/`**; only when the segment is exactly `**` |
+| `?` | exactly one Unicode **code point**, never `/` |
+| `{a,b}` | alternation; nests; an alternative may contain `/`; an empty alternative is allowed |
+| `[abc]` `[a-z]` | character class, one code point, never `/` |
+| `[!abc]` `[^abc]` | negated class; `!` and `^` both work |
+| `[]abc]` `[a-]` | `]` first and `-` last are literals, per POSIX |
+
+Two API decisions that are part of the contract:
+
+- **Directories are excluded by default.** They are rows in this table too, so
+  `/src/**` would otherwise return `/src` and every directory under it.
+  `kind: "dir" | "any"` asks for them. This is `fast-glob`'s default and what a
+  caller almost always means, but it is a default, so it is written down.
+- **There is no result cap, deliberately.** A truncated glob is not a smaller
+  answer, it is a wrong one. If feat-013 needs a cap it belongs at the tool
+  layer, where the truncation can be *reported* to the model rather than
+  silently making an existing file look absent.
+
+Three behaviours inside the supported set that are choices, not consequences:
+
+1. **A trailing `**` matches the directory itself.** `/src/**` matches `/src`.
+   `**` means zero-or-more segments *everywhere* it appears, with no special case
+   at the end; some shells special-case it and this deliberately does not,
+   because one rule that always holds beats two rules that mostly do. The
+   spelling for "everything under `/src`, excluding `/src`" is `/src/` + `**` +
+   `/*`.
+2. **`?` counts code points, not UTF-16 units and not bytes.** So `?` matches
+   `é` (U+00E9) and matches `🙂` (a surrogate pair) — but a combining sequence
+   `e` + U+0301 is two code points and needs `??`. No NFC folding happens
+   anywhere in this filesystem, so pretending otherwise here would be a lie
+   about what `write()` stored.
+3. **A character class is the only way to match a metacharacter literally** —
+   `[*]`, `[?]`, `[[]`, `[{]`. That is a direct consequence of having no
+   backslash escapes (below), so the escape hatch has to work, and it is tested
+   for every metacharacter.
+
+Only three things throw `FsError`: a pattern `normalizePath` rejects, an
+expansion past the cap, and a reversed class range `[z-a]`. Everything else has
+a defined behaviour rather than an exception.
+
+**`MAX_BRACE_EXPANSIONS = 256`, and it is not a measurement.** Brace expansion is
+multiplicative and the pattern is model-written, so `{a,b}` nine times over is
+512 patterns from 46 characters. 256 is 2⁸ — eight nested two-way choices, far
+past anything written on purpose. Nothing was benchmarked to pick it; it is a
+design cap and is labelled as one in the source. Over the cap the compile is
+refused rather than computed.
+
+**A reversed range is the one malformed class that throws.** `[z-a]` can only be
+a mistake, and the alternative — a class that matches nothing, forever, quietly —
+is exactly the failure mode this feature exists to avoid.
+
+### DELIBERATELY NOT SUPPORTED — and what happens instead
+
+Every row here has a test asserting the behaviour in the third column, so these
+are documented behaviours rather than undefined ones.
+
+| Not supported | Why not | What happens instead |
+|---|---|---|
+| **backslash escapes** (`\*`) | There is no shell here to have stripped a backslash, and a path may legitimately contain one. Making `\` an escape would make a real filename unmatchable and would need a second escaping rule inside classes. | `\` is an ordinary character. `/src/\*.ts` matches names starting with a literal backslash. Use `[*]` to match an asterisk. |
+| **`!` pattern negation** | Negation is a *set* operation, not a matching one. It belongs in the caller's filter or in feat-013's tool schema, where an exclude list can be shown to the model, not smuggled into a leading character. | `!` is an ordinary character; `/src/!a.ts` matches a file called `!a.ts`. |
+| **extglob** `!(…)` `+(…)` `@(…)` `*(…)` `?(…)` | Real regex-grade alternation with quantifiers, needing a backtracking engine per segment. The cost is not the code, it is that `(`, `)` and `|` would stop being ordinary filename characters. `{a,b}` already covers the common case. | `(`, `)`, `|` are literal; a leading `?`/`*`/`+` keeps its ordinary meaning. `/src/?(a).ts` matches `x(a).ts`, not `a.ts`. |
+| **POSIX classes** `[[:alpha:]]` | A named-class table (`alpha`, `digit`, `punct`, …) whose meaning is locale- and Unicode-version-dependent. `[a-z]` says what it means with no table. | Parses as an ordinary class: the class ends at the first `]`, so `[[:alpha:]]` is the set `[ : a l p h` followed by a literal `]`, matching two-character names like `a]`. |
+| **`{1..5}` / `{a..z}` sequences** | Needs a numeric/alphabetic mini-language (padding, step, direction) that has nothing to do with matching paths. | A brace group with no top-level comma is not a group, exactly as in bash: `{1..5}` and `{a}` are literal text. |
+| **case-insensitive matching** | `path` is a `TEXT PRIMARY KEY` under SQLite's default BINARY collation, so the *table* is case-sensitive. A case-folding matcher would disagree with `stat()` about which files exist — and Unicode case folding is locale-dependent besides. | Always case-sensitive. `/README*` does not match `/readme.md`. |
+| **the dotfile rule** | bash and minimatch hide leading-dot names from `*`. Copying that would mean `/**` + `/*` silently omits `.env` — precisely the wrong-but-plausible answer this feature exists to avoid. An agent that cannot see `.gitignore` unless it knows to ask twice is worse off than one with no hidden-file concept at all. | `*` matches a leading dot. `/*` matches `/.env`. |
+| **implicit recursion** | `*.ts` meaning "anywhere" would make the anchored form unspellable and would make every cheap pattern a full-table scan. | Patterns are anchored. `*.ts` is root-level only; recursion is opt-in with `**`. |
+| **partial-segment `**`** (`**.ts`, `a**b`, `***`) | Only a whole segment can sensibly mean "zero or more segments"; `**.ts` has no coherent reading that crosses `/`. | Runs of `*` collapse to one `*`, so these behave as `*` and stay inside their segment. |
+| **`~` expansion, environment variables** | There is no home directory, no user and no environment inside a Durable Object. | `~` and `$` are ordinary characters; `~/x` is the relative pattern `/~/x`. |
+| **multiple patterns / ignore lists per call** | One pattern in, one list out. Composing is the caller's job and is one `.filter()`. | `glob()` takes exactly one pattern. |
+
+**One known interaction, recorded rather than papered over.** Brace expansion
+runs before character classes are parsed and does not know they exist, so a `{`,
+`}` or `,` written *inside* a class still counts as brace syntax. Alone the
+escape hatch works — `/data/[{].bin` matches `/data/{.bin`, because there is no
+group to find. Combined with a real group in the same pattern, the scanner splits
+inside the class: `/data/{[{],[}]}.bin` expands to `/data/{[]]}.bin` and
+`/data/{[[]}.bin`. That is pinned by a test. The fix would be teaching the brace
+scanner about class syntax, i.e. two parsers that must agree about the same
+characters — a worse bug than a rare pattern behaving oddly.
+
+### How it works, in two paragraphs
+
+Compile: normalize the pattern → expand braces over the whole string (groups may
+contain `/`, so expansion must precede segmentation) → split each expansion into
+segments → compile each segment to tokens (`star`, `any`, `lit`, `class`), with
+the segment that is exactly `**` marked as a globstar.
+
+Match: two levels of the same standard backtracking wildcard loop — advance
+greedily, remember the last variable-length wildcard, and on a mismatch resume
+one position further along it. At the segment level the wildcard is `**`; at the
+character level it is `*`. Each level has exactly one variable-length construct,
+which is why one backtrack point suffices and why there is no recursion and no
+exponential case: worst case is O(pattern × subject) per level. A path segment
+can never contain `/` because the split guarantees it, so `*`, `?` and classes
+need no "must not match `/`" rule — that property is structural rather than a
+check someone could forget.
+
+`glob()` filters `FileStore.stats()`. Before running the matcher it skips rows
+outside the pattern's literal leading directory, using feat-010's own
+`subtreeBounds` half-open range so that "under this directory" means here exactly
+what it means to `FileStore.remove`. A test asserts, for seven patterns, that the
+filtered result equals the unfiltered walk — the optimisation is checked against
+the thing it optimises rather than trusted.
+
+### Acceptance — T2.3: unit tests, including `**` across directories and a non-match
+
+```
+$ bun test test/glob.test.ts
+bun test v1.2.15 (df017990)
+
+test/glob.test.ts:
+(pass) * — within one segment, never across > matches a run of characters inside a segment [0.89ms]
+(pass) * — within one segment, never across > matches the empty run [0.44ms]
+(pass) * — within one segment, never across > stops at a directory boundary — this is the whole point of * [0.10ms]
+(pass) * — within one segment, never across > backtracks rather than committing to the first greedy split [0.12ms]
+(pass) ** — crossing directory boundaries > crosses any number of boundaries, including zero [0.06ms]
+(pass) ** — crossing directory boundaries > crosses boundaries in the middle of a pattern too [0.06ms]
+(pass) ** — crossing directory boundaries > more than one ** in a pattern, with backtracking between them [0.06ms]
+(pass) ** — crossing directory boundaries > a trailing ** matches the directory itself as well as its subtree [0.07ms]
+(pass) ** — crossing directory boundaries > a leading ** anchors nothing [0.13ms]
+(pass) ? — exactly one character > matches one character and never a separator [0.12ms]
+(pass) ? — exactly one character > one character means one Unicode code point, not one UTF-16 unit [0.05ms]
+(pass) {a,b} — brace alternation > expands to alternatives, in order, left group first [0.10ms]
+(pass) {a,b} — brace alternation > matches any alternative and nothing else [0.08ms]
+(pass) {a,b} — brace alternation > nests [0.07ms]
+(pass) {a,b} — brace alternation > a group may contain a separator, so alternatives differ in depth [0.03ms]
+(pass) {a,b} — brace alternation > an empty alternative is an alternative [0.02ms]
+(pass) {a,b} — brace alternation > refuses an expansion past the cap instead of computing it [0.66ms]
+(pass) character classes > [abc], ranges, and multiple ranges in one class [0.16ms]
+(pass) character classes > a class matches exactly one character [0.06ms]
+(pass) character classes > negation, with either ! or ^ [0.02ms]
+(pass) character classes > ] first and - last are literals, per POSIX [0.04ms]
+(pass) character classes > a class is the only way to match a metacharacter literally [0.04ms]
+(pass) character classes > a reversed range is refused, not silently matched by nothing [0.08ms]
+(pass) path semantics are feat-010's, applied to the pattern too > the pattern is normalized before it is compiled [0.03ms]
+(pass) path semantics are feat-010's, applied to the pattern too > the path under test is normalized before it is matched [0.03ms]
+(pass) path semantics are feat-010's, applied to the pattern too > a pattern that escapes the root, or is malformed, is refused [0.03ms]
+(pass) path semantics are feat-010's, applied to the pattern too > a relative pattern is resolved against `from`, which defaults to / [0.16ms]
+(pass) path semantics are feat-010's, applied to the pattern too > `base` is the literal prefix every expansion shares [0.04ms]
+(pass) deliberately NOT supported — the documented behaviour of each > backslash escapes: a backslash is an ordinary path character [0.07ms]
+(pass) deliberately NOT supported — the documented behaviour of each > ! negation of a pattern: a leading ! is a literal character [0.03ms]
+(pass) deliberately NOT supported — the documented behaviour of each > extglob: !(…) +(…) @(…) *(…) ?(…) are not groups [0.03ms]
+(pass) deliberately NOT supported — the documented behaviour of each > POSIX bracket expressions: [[:alpha:]] is an ordinary class [0.04ms]
+(pass) deliberately NOT supported — the documented behaviour of each > {1..5} sequence expressions: literal text [0.05ms]
+(pass) deliberately NOT supported — the documented behaviour of each > an unmatched { or [ is a literal character, not an error [0.04ms]
+(pass) deliberately NOT supported — the documented behaviour of each > a brace character inside a class, in a pattern that also has a group [0.04ms]
+(pass) deliberately NOT supported — the documented behaviour of each > case-insensitive matching: matching is case-sensitive, always [0.06ms]
+(pass) deliberately NOT supported — the documented behaviour of each > the dotfile rule: * matches a leading dot [0.04ms]
+(pass) deliberately NOT supported — the documented behaviour of each > implicit recursion: a pattern is anchored, ** is opt-in [0.01ms]
+(pass) deliberately NOT supported — the documented behaviour of each > partial-segment **: only a whole segment crosses directories [0.04ms]
+(pass) deliberately NOT supported — the documented behaviour of each > ~ expansion: a tilde is an ordinary character [0.03ms]
+(pass) deliberately NOT supported — the documented behaviour of each > .. produced by a brace expansion is not re-resolved [0.02ms]
+(pass) glob over the file table > ** crosses directory boundaries over real rows [0.32ms]
+(pass) glob over the file table > a non-matching pattern returns nothing [0.30ms]
+(pass) glob over the file table > results are ordered by path, and are whole rows not just names [0.05ms]
+(pass) glob over the file table > a spilled file matches exactly like an inline one
+(pass) glob over the file table > directories are excluded by default and available on request [0.20ms]
+(pass) glob over the file table > brace alternation and classes over real rows [0.12ms]
+(pass) glob over the file table > a relative pattern is resolved against `from`
+(pass) glob over the file table > the literal-base filter never hides a row the matcher would accept [0.32ms]
+(pass) glob over the file table > the root is never returned — it has no row
+
+ 50 pass
+ 0 fail
+ 183 expect() calls
+Ran 50 tests across 1 files. [29.00ms]
+```
+
+The two the check names by hand:
+
+- **`**` crossing directory boundaries** — five tests. `/**` + `/*.ts` matches at
+  depth 0, 1 and 4; a mid-pattern `**` matches `/src/a/b/test/x.ts`; two `**` in
+  one pattern backtrack against each other; and `/**` + `/a/*.ts` matches
+  `/x/a/y/a/z.ts`, which requires abandoning the first candidate for `a`. Over
+  real rows: `/**` + `/*.ts` returns the three `.ts` files at three different
+  depths and nothing else.
+- **A non-matching case returning nothing** — `/**` + `/*.rs` → `[]`,
+  `/nope/**` → `[]`, `/src/lib/[0-9]*.ts` → `[]`, `/src/index.tsx` → `[]`,
+  against a store holding seven real files.
+
+Whole suite after the feature: `bun run typecheck` clean, `bun test` **122 pass /
+0 fail / 439 expect() calls** across 8 files, up from 72 / 0 / 256 across 7.
+
+The last block of the test file runs `glob()` against a real `FileStore` on a
+real `bun:sqlite` engine, including a file of `SPILLOVER_THRESHOLD + 1` bytes
+that is stored as an R2 pointer. It matches identically to the inline file beside
+it, and the returned row still reports `storage: "r2"` — glob never learns where
+a file's bytes are, which is the property feat-010 routed inside the store to
+guarantee.
+
+**Cost:** zero model tokens. Nothing in feat-011 reaches the provider.
+
+**What this does NOT establish.** No measurement of any kind — nothing here is
+timed and no number in this entry is a benchmark; the only constants are a
+design cap (256) and feat-010's inherited limits. Not run inside a Durable
+Object: the matcher is pure TypeScript over strings and touches no binding, but
+"passes under Bun" is not "ran on workerd", and the first deployed exercise of it
+will be feat-013's. No performance claim: the algorithm is O(pattern × subject)
+per level by construction, which is an argument from the code and not a
+measurement, and `glob()` currently walks every row rather than pushing the
+pattern into SQL. The model has never seen this matcher — whether the documented
+syntax is the syntax a model actually writes is feat-013's question, and if it
+turns out models reach for `!(…)` or expect `*.ts` to recurse, that is an
+argument for changing the contract, made there and recorded here.
