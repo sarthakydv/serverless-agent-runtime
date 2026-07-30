@@ -16,7 +16,8 @@ Format:
 
 ## Owed measurements
 
-- [ ] Worker Loader availability, local and deployed (T0.2, T0.3)
+- [x] Worker Loader availability, local and deployed (T0.2, T0.3) — **both pass.**
+      Local on any plan; deployed requires Workers Paid, which was purchased.
 - [ ] R2 round-trip, and whether the account required a card (T0.4)
 - [ ] DO SQLite row-size ceiling → spillover threshold (T2.1)
 - [ ] Final tool count and the justification for each (T2.5)
@@ -454,3 +455,90 @@ made from inside the DO yet.
 `glm-4.7` (204 K), `glm-5-turbo` (200 K), `glm-5.1` (200 K), `glm-5.2` (1 M),
 `glm-5v-turbo` (200 K). Note feat-019 names `glm-4.5-air`, `glm-4.7`, `glm-5.2`
 — all three exist.
+
+## 2026-07-30 — ✅ GATE CLEARED: Worker Loader round-trips on a deployed Worker (feat-003, T0.3)
+
+**What changed:** Workers Paid was purchased. The `[code: 10195]` deploy
+rejection recorded in the two entries above was the only thing between this
+project and a deployed Worker Loader, and it is gone. Nothing in the code
+changed — same commit, same `worker_loaders` block, no substitute.
+
+**Deployed** (from the root session, `bunx wrangler deploy`, wrangler 4.115.0):
+
+```
+Total Upload: 966.69 KiB / gzip: 176.58 KiB
+Worker Startup Time: 21 ms
+  https://serverless-agent-runtime.saarthak-yadav.workers.dev
+Current Version ID: 224dccad-7427-4546-b2a3-7ee1c72e4ad1
+```
+
+Confirmed still live and at 100% traffic before measuring:
+
+```
+$ bunx wrangler deployments list
+Created:     2026-07-30T04:29:13.900Z
+Version(s):  (100%) 224dccad-7427-4546-b2a3-7ee1c72e4ad1
+```
+
+**Ran — the T0.3 acceptance check, re-run in this session rather than taken on
+trust from the deploying session.** `git status` clean at `a4674fd`, so the
+running code is the code in the tree:
+
+```
+$ curl -s -X POST https://serverless-agent-runtime.saarthak-yadav.workers.dev/thread/feat003/spike   (3 consecutive)
+{"thread":"feat003","isolate":{"message":"hello from an isolate","callsInThisIsolate":1,"envKeys":[],"requestUrl":"https://isolate.invalid/"},"elapsedMs":7}
+{"thread":"feat003","isolate":{"message":"hello from an isolate","callsInThisIsolate":1,"envKeys":[],"requestUrl":"https://isolate.invalid/"},"elapsedMs":6}
+{"thread":"feat003","isolate":{"message":"hello from an isolate","callsInThisIsolate":1,"envKeys":[],"requestUrl":"https://isolate.invalid/"},"elapsedMs":7}
+
+$ ... /thread/feat003-verify/spike    (fresh thread, cold DO)  -> elapsedMs 44, then 8 on the next call
+$ ... /thread/feat003-verify2/spike   (second fresh thread)    -> elapsedMs 54
+```
+
+**Got — every clause of the check holds on real infrastructure:**
+
+| Claim | Evidence, deployed |
+|---|---|
+| The isolate's string reaches the HTTP response | `"hello from an isolate"`, a literal that exists only inside `SPIKE_MODULE` in `src/isolate.ts` |
+| A **fresh** isolate per call, not a cached one | `callsInThisIsolate: 1` on all five calls. It counts against the isolate's own `globalThis`; a reused isolate would read 2 |
+| The isolate gets no bindings and no secrets | `envKeys: []` |
+| No `eval`/`new Function` | `grep -rn 'eval(\|new Function' src/` matches only the two comment lines in `src/isolate.ts` that explain why they are not used |
+
+**Concluded:**
+
+- **`envKeys: []` is now confirmed on real Cloudflare infrastructure, not only
+  under local `wrangler dev`.** This is the part that matters beyond the gate:
+  feat-002 established the empty-env property against `workerd` on a laptop,
+  where it could have been an artifact of local emulation. The deployed Worker
+  reports the same thing, so the "no credentials in the sandbox" claim rests on
+  production behaviour. The same upgrade applies to "fresh isolate per call" —
+  `callsInThisIsolate: 1` deployed, not just locally.
+- **The gate is cleared and M3 is unblocked.** feat-014 and everything
+  downstream of it can now reach a deployed URL. feat-003 → `done`.
+
+**Preliminary deployed isolate round-trip time** — `LOADER.get()` to the
+isolate's parsed response, measured inside the DO:
+
+| | ms |
+|---|---|
+| warm DO, 5 samples | 6, 7, 7, 8 (and 44/54 cold, below) |
+| first call on a cold DO | 44, 54 |
+
+The deploying session saw 13 / 8 / 7 ms warm and 66 ms on a cold thread; this
+session's re-run saw 6–8 ms warm and 44 / 54 ms cold. Same order of magnitude,
+different samples. **Not a resume number** — n is tiny, the client is a laptop
+on unmeasured network, and cold/warm are not yet separated from DO wake-up.
+T4.3 (feat-019) owns isolate cold start and has to measure it properly.
+
+**Unrelated observation, unreproduced:** the deploying session reported that the
+**first** request to `/health` after the deploy returned Cloudflare error
+**1042**, and that every subsequent request returned 200. Three `/health`
+requests in this session returned `{"ok":true}` / HTTP 200 at 95, 75, 95 ms, so
+the 1042 did not recur and there was nothing left to investigate by the time
+this session started. Logged as a **transient with no established cause** — a
+one-shot edge error immediately after a first-ever deploy of a new script is
+consistent with propagation, but that is a guess and is not being recorded as a
+finding. If it reappears on a later deploy, chase it then. For the record, `1042`
+also appears in the first GATE entry above, where the *temporary preview
+account's* control Worker returned `1042`/`1104`/`1101` persistently. Whether
+the two share a cause is unknown and not worth asserting — that one never
+stopped, this one stopped after a single request.
