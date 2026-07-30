@@ -17,11 +17,17 @@
   needs `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on
   the `/ws` upgrade only, the same secret as an offered subprotocol
   `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
-- ⚠️ **`AGENT_SHARED_SECRET` was printed into a session transcript on
-  2026-07-30** (session 5, to paste into the browser client). It has **not** been
-  rotated. Rotate it — `wrangler secret put AGENT_SHARED_SECRET` plus `.dev.vars`
-  — if that transcript is shared anywhere. Same class of slip as the session-2
-  z.ai key exposure, which was rotated.
+- ✅ **`AGENT_SHARED_SECRET` was rotated on 2026-07-30** (session 5). The
+  previous value had been printed into a session transcript to be pasted into the
+  browser client — the same class of slip as the session-2 z.ai key exposure, and
+  handled the same way. New value: 64 hex chars, `wrangler secret put` plus
+  `.dev.vars`; **no code change and no redeploy were needed**, because the gate
+  reads the value at request time. The old value is dead and the new one works —
+  verified against the deployed URL. **Nothing is outstanding.**
+- **Do not paste a secret into a terminal to save a lookup.** Read it out of
+  `.dev.vars` at the point of use, or let a script read it (both
+  `scripts/ws-client.ts` and `scripts/raw-ws.ts` do, and neither accepts it as an
+  argv value, because argv is visible to every process on the machine).
 
 ## Where things stand
 

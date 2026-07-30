@@ -1280,3 +1280,76 @@ reason `src/model.ts` carries `cost: 0`.
 - **Latency.** n = 2 deployed turns from one client location on `glm-4.7`.
   feat-019 owns end-to-end turn latency.
 - **Behaviour under load or with many sockets.** Two sockets, one thread.
+
+---
+
+## 2026-07-30 — `AGENT_SHARED_SECRET` rotated (session 5 hygiene)
+
+**Why:** the value was printed into a session transcript during feat-007, to be
+pasted into the browser client. Avoidable — the client's own scripts read it out
+of `.dev.vars` and never take it as an argv value, and the browser step could
+have said "copy it from `.dev.vars`". Same class of slip as the session-2 z.ai
+key exposure, so handled the same way rather than argued down.
+
+**Ran:**
+
+```
+$ openssl rand -hex 32 > <scratch>/new-secret          # 64 hex chars, RFC 7230 token-safe
+$ tr -d '\n' < <scratch>/new-secret | bunx wrangler secret put AGENT_SHARED_SECRET
+🌀 Creating the secret for the Worker "serverless-agent-runtime"
+✨ Success! Uploaded secret AGENT_SHARED_SECRET
+$ (rewrote the AGENT_SHARED_SECRET line in .dev.vars, ZAI_API_KEY untouched)
+$ git check-ignore -v .dev.vars
+.gitignore:4:.dev.vars	.dev.vars
+```
+
+**No code change and no redeploy.** The gate reads the value at request time, so
+rotation is a secret operation only. Version `4c4f3d70` stayed live throughout.
+
+**Got — the propagation window is real for secrets too, not just deploys.**
+Immediately after `secret put`, 15 requests with each value:
+
+```
+round 1  old-secret: 401 401 401 401 401 401 401 401 401 401 200 200 401 401 401
+         new-secret: 401 200 200 200 200 401 200 401 200 200 401 200 200 200 401
+round 2  old-secret: 401 401 401 401 200 401 200 401 401 401 200 200 401 401 200
+         new-secret: 200 200 200 401 200 200 200 200 401 200 200 401 200 200 200
+round 3  old-secret: 401 401 401 401 200 401 401 200 401 401 401 401 401 401 401
+         new-secret: 200 200 200 200 401 200 200 200 401 200 200 200 401 200 200
+```
+
+**Concluded:** for a period after `wrangler secret put`, **both the old and the
+new value are accepted**, depending on which edge serves the request — the same
+non-atomic behaviour already recorded for `wrangler deploy`. The gate is never
+*open* during the window (an unrelated value 401s throughout); it transiently
+honours two valid values.
+
+**The operational consequence, which is the reason this is written down:** a
+rotation does not revoke the old secret at the moment the command returns.
+Anything rotating a credential *because it leaked* must poll until the old value
+is refused everywhere before calling the leak closed.
+
+**Settled**, polling 25 requests per value every 30 s:
+
+```
+t+30s  old accepted 1/25   new accepted 25/25
+t+60s  old accepted 0/25   new accepted 25/25   <- SETTLED
+```
+
+**Final confirmation**, larger sample, both ways of presenting the secret:
+
+```
+old secret, 40x GET /thread/rotate/count           -> 401 x40
+old secret, 20x ws upgrade via the subprotocol     -> 401 x20
+new secret, 40x GET /thread/rotate/count           -> 200 x40
+new secret, one real WebSocket turn (subprotocol)  -> 101 with
+    Sec-WebSocket-Protocol: agent-stream, attached frame, 8 text deltas,
+    byte-identical to done.text
+```
+
+Roughly **60 seconds** from `secret put` to the old value being refused on
+40/40 + 20/20. That is one observation, not a bound — see below.
+
+**Not established:** the propagation mechanism or any guaranteed bound on the
+window. Observed on one account, one Worker, one client location. Do not quote a
+duration as a property of the platform.
