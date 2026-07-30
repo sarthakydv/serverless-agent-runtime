@@ -91,6 +91,10 @@ export default {
           });
         }
 
+        if (route.action === "r2") {
+          return json({ thread: route.threadId, r2: await stub.r2RoundTrip() });
+        }
+
         const count =
           route.action === "bump" ? await stub.bump() : await stub.count();
         return json({
@@ -107,6 +111,7 @@ export default {
             routes: [
               "/health",
               "/thread/:id/(bump|count|spike|history)",
+              "/thread/:id/r2",
               "/thread/:id/events?since=<seq>",
               "WebSocket /thread/:id/ws",
             ],

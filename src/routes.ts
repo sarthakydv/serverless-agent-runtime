@@ -21,6 +21,7 @@ const THREAD_ACTIONS = [
   "ws",
   "history",
   "events",
+  "r2",
 ] as const;
 
 function isThreadAction(value: string): value is ThreadAction {

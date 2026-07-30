@@ -5,6 +5,13 @@ export interface Env {
   /** Worker Loader — one fresh V8 isolate per code-mode execution. */
   LOADER: WorkerLoader;
   /**
+   * R2 bucket — the filesystem's spillover store for blobs above the measured
+   * SQLite row ceiling. feat-004 proves the binding round-trips bytes; feat-010
+   * builds `src/fs/` on top of it. Like every other binding it reaches the
+   * Durable Object through `this.env`; the sandbox never gets the raw binding.
+   */
+  R2: R2Bucket;
+  /**
    * z.ai API key for GLM. `.dev.vars` locally, a Worker secret in production.
    * Read only inside the Durable Object; never persisted, never passed into an
    * isolate's env.

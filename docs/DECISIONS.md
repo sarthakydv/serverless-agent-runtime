@@ -1710,3 +1710,131 @@ SUMMARY  arm A PASS | arm B eviction YES | arm C PASS
 **Concluded:** all three reproduce on a clean thread in a single process, and
 arm A's negative result reproduces too — the mid-stream disconnect evicted
 nothing, on this run as on the first.
+
+---
+
+## 2026-07-30 — feat-004: R2 byte-identical round-trip, local and deployed
+
+**What was built.** An `R2` binding (`r2_buckets` in `wrangler.jsonc`, bucket
+`serverless-agent-runtime`), added to the `Env` type and reached from the
+Durable Object via `this.env.R2` — the same place `src/fs/` will reach it in
+feat-010. A gated route `GET /thread/:id/r2` runs one round-trip through
+`src/r2.ts`: it puts a fixed, **non-text** payload (every byte value 0x00–0xff
+cycled to 8 192 bytes, so null bytes and illegal-UTF-8 bytes are present and a
+`.text()`-based check would silently mangle them), reads it straight back, and
+compares the two `Uint8Array`s element-wise. The result carries `match`, both
+lengths, and both SHA-256 digests so the comparison is re-checkable
+independently. `match` is the load-bearing field; the hashes are the corroboration.
+
+The acceptance check is byte comparison, not string eyeballing. The payload is
+deterministic on purpose: a local run and a deployed run of the same key must
+hash to the same string if both round-tripped it.
+
+### R2 had to be enabled — a separate step from the payment method
+
+**Ran, before anything round-tripped:** `wrangler r2 bucket create
+serverless-agent-runtime` and `wrangler r2 bucket list`.
+
+**Got:** both rejected with `[code: 10042] Please enable R2 through the
+Cloudflare Dashboard.` R2 was not active on the account, even though Workers
+Paid had already been purchased at feat-003.
+
+**Concluded — the payment-method question, answered honestly rather than with
+a yes/no.** R2 is a Workers Paid feature, so it does require a payment method.
+But Workers Paid was already purchased at feat-003, so **a card was already on
+file before this feature started** — feat-004 added no new payment method. What
+R2 required, beyond the card that was already there, was a **one-time "Enable
+R2" toggle in the dashboard**, which is a consent/activation step and not a
+billing step. So the question "did the account require a payment method?" is
+moot for this feature in exactly the way the dispatch brief allowed: the answer
+is *"yes, R2 needs a paid plan, but the card was already on file from feat-003,
+so the real gating action was the dashboard enable, not billing."* Per the rule
+against retro-claiming an answer the sequence cannot support: feat-004 **cannot**
+claim it proved "R2 works without a payment method" — the card was already
+there, so that question was never open.
+
+The enable was a human action on the account-scoped R2 dashboard page; once
+clicked, `wrangler r2 bucket create serverless-agent-runtime` succeeded
+immediately and `bucket list` showed `creation_date: 2026-07-30T17:10:21Z`.
+**No account id is recorded in this entry** — the GATE entries above contain it
+and it is not needed here.
+
+### Local round-trip — `wrangler dev`, emulated R2
+
+Local `wrangler dev` emulates R2 under `.wrangler/state` — a genuinely separate
+store from the cloud bucket, which is the point of running both.
+
+```
+env.R2 (serverless-agent-runtime)  R2 Bucket  local
+
+$ curl -s localhost:8787/health                                              -> {"ok":true}
+$ curl -s -o /dev/null -w '%{http_code}' …/thread/feat004/r2  (no header)     -> 401
+$ curl -s -H "x-agent-secret: …" localhost:8787/thread/feat004/r2
+{"thread":"feat004","r2":{
+  "ok":true,"key":"feat004/feat004","match":true,
+  "writtenLen":8192,"readLen":8192,
+  "writtenSha256":"dc404a613fedaeb54034514bc6505f56b933caa5250299ba7d094377a51caa46",
+  "readSha256":"dc404a613fedaeb54034514bc6505f56b933caa5250299ba7d094377a51caa46"
+}}
+```
+
+**Independent cross-check** — the SHA-256 of the identical 8 192-byte payload
+computed by Bun's own `crypto.subtle` outside the Worker:
+
+```
+independent sha256: dc404a613fedaeb54034514bc6505f56b933caa5250299ba7d094377a51caa46
+```
+
+That matches both digests the Worker reported. So `match:true` is not the
+Worker asserting its own output — the hash the Worker puts on the response is
+independently reproducible. Stable across a second call (same hash) and across a
+distinct thread id (`feat004/feat004b`, same hash).
+
+### Deployed round-trip — the real cloud bucket
+
+Deployed version `5b41550c-0e45-4492-a78c-0d4471a6ce07`, binding live:
+
+```
+env.R2 (serverless-agent-runtime)  R2 Bucket
+
+$ curl -s -H "x-agent-secret: …" …/thread/feat004/r2
+{"thread":"feat004","r2":{
+  "ok":true,"key":"feat004/feat004","match":true,
+  "writtenLen":8192,"readLen":8192,
+  "writtenSha256":"dc404a613fedaeb54034514bc6505f56b933caa5250299ba7d094377a51caa46",
+  "readSha256":"dc404a613fedaeb54034514bc6505f56b933caa5250299ba7d094377a51caa46"
+}}
+```
+
+**Three independent agreements on one number.** local written === local read
+=== deployed written === deployed read === independent-Bun, all
+`dc404a613fedaeb54034514bc6505f56b933caa5250299ba7d094377a51caa46`. That is the
+byte-identical round-trip in both environments, cross-checked a third way.
+Three more deployed calls returned `match:true` with the same hash; a distinct
+key (`feat004/feat004-deployed2`) did too.
+
+**Gate, deployed:** 401 without the secret, 401 with a wrong secret, `/health`
+200 ungated. The R2 route spends R2 Class A/B ops (well inside the included
+1 M / 10 M tiers), so gating it is the same precaution as `/spike` and `/ws`.
+
+**Deploy propagation:** consistent with the known non-atomic behaviour. The
+first deployed `/r2` returned 200 only after a 50 s wait; earlier features saw a
+~45 s window where the old version served a share of traffic. The old version
+here had no `/r2` action (it would have 404'd), so the wait was the cheap check
+for full rollout rather than a correctness risk.
+
+### What feat-004 does NOT establish
+
+- **Not the filesystem.** A reachability spike — one fixed payload, one key,
+  put-then-get. feat-010 builds `src/fs/` (inline/R2 routing by the feat-009
+  threshold) on this binding.
+- **No large objects, no multipart, no ranges.** 8 KiB only. R2's large-object
+  path and `get` ranges are untested; feat-018's R2-sized eval task will
+  exercise them.
+- **No concurrency.** One key at a time, sequential put/get. Concurrent writes
+  to the same key are untested.
+- **The object is left in the bucket** (the spike does not delete). It is one
+  8 KiB object — inside the 10 GB-mo included tier by many orders of magnitude.
+- **Local R2 is local only.** `.wrangler/state` R2 is not the cloud bucket; the
+  two were tested as two separate stores, which is what "both environments"
+  required.

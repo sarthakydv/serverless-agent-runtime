@@ -5,6 +5,7 @@ import { offersSubprotocol, WS_SUBPROTOCOL } from "./auth";
 import type { Env } from "./env";
 import { runSpike, type SpikeResult } from "./isolate";
 import { resolveModel } from "./model";
+import { R2_SPIKE_PREFIX, roundTrip, type R2RoundTripResult } from "./r2";
 import { parseClientMessage } from "./socket";
 import { streamFn } from "./stream";
 import { createEchoTool } from "./tools/echo";
@@ -176,6 +177,19 @@ export class AgentThread extends DurableObject<Env> {
    */
   spike(): Promise<SpikeResult> {
     return runSpike(this.env.LOADER);
+  }
+
+  /**
+   * feat-004 — R2 round-trip through the bucket the DO holds.
+   *
+   * Routed through the DO rather than the Worker for the same reason `spike` is:
+   * the filesystem this binding backs will live in the DO, so the reachability
+   * check originates where its first real user will. The key is namespaced by
+   * the thread id only so two threads probing at once do not clobber each other
+   * — the bucket itself is global, not per-thread.
+   */
+  r2RoundTrip(): Promise<R2RoundTripResult> {
+    return roundTrip(this.env.R2, `${R2_SPIKE_PREFIX}${this.tenantId}`);
   }
 
   /**

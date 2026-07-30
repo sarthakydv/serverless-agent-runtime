@@ -23,6 +23,17 @@
       "binding": "LOADER"
     }
   ],
+  // R2 bucket — the filesystem's spillover store (feat-010). Bound here so
+  // feat-004 can prove a byte-identical round-trip in both environments first.
+  // Local `wrangler dev` emulates R2 under `.wrangler/state`; the deployed
+  // Worker talks to the real cloud bucket. No `account_id` field — the OAuth
+  // session selects the account, and the account id stays out of the tree.
+  "r2_buckets": [
+    {
+      "binding": "R2",
+      "bucket_name": "serverless-agent-runtime"
+    }
+  ],
   "migrations": [
     {
       "tag": "v1",
