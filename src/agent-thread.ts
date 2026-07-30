@@ -646,7 +646,7 @@ export class AgentThread extends DurableObject<Env> {
       return;
     }
 
-    let model;
+    let model: ReturnType<typeof resolveModel>;
     try {
       model = resolveModel(modelId);
     } catch (err) {
@@ -800,8 +800,9 @@ export class AgentThread extends DurableObject<Env> {
    * class asserts about itself.
    */
   private instance(): InstanceInfo {
+    this.instanceIdValue ??= crypto.randomUUID();
     return {
-      id: (this.instanceIdValue ??= crypto.randomUUID()),
+      id: this.instanceIdValue,
       boots: this.boots,
       ageMs: Date.now() - this.constructedAt,
       sockets: this.ctx.getWebSockets().length,

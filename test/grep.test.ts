@@ -653,7 +653,6 @@ describe("R2-backed files ARE searched — feat-012's fourth decision", () => {
   });
 
   test("the caller can decline the cost — and is TOLD which files it declined", async () => {
-    const key = String(fs.rawRow("/data/spilled.log")!.r2_key);
     r2.gets.length = 0;
     // `maxFileBytes: SPILLOVER_THRESHOLD` is the spelling for "inline only",
     // said in bytes, so grep never has to branch on `storage`.

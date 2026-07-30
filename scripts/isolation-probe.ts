@@ -555,7 +555,7 @@ const files = await get(`/thread/${thread}/files`);
 const spilled = (files.files ?? []).find((f: any) => f.path === "/spilled.txt");
 console.log("── where the sandbox's spilled write landed, read back through GET /files");
 console.log(`   ${JSON.stringify(spilled)}`);
-if (!spilled || spilled.storage !== "r2") {
+if (spilled?.storage !== "r2") {
   failures.push("the sandbox's 1 MiB+ write did not reach R2, so its key proves nothing");
 } else if (!String(spilled.r2Key).startsWith(`tenant/${thread}/`)) {
   failures.push(

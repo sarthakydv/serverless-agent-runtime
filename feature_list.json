@@ -1,4 +1,5 @@
 {
+  "verification_required": true,
   "features": [
     {
       "id": "feat-001",
@@ -6,6 +7,7 @@
       "description": "Scaffold a Cloudflare Worker with one SQLite-backed Durable Object class and a route that increments a counter inside it. Done when: counter persists across requests AND across a wrangler dev restart.",
       "dependencies": [],
       "status": "done",
+      "verification": "bunx wrangler dev --port 8787; curl -s localhost:8787/thread/demo/bump twice, then kill and restart wrangler dev and curl -s localhost:8787/thread/demo/count. The counter persists across requests and across the restart.",
       "evidence": "DONE \u2014 the DO counter persists across requests and across a `wrangler dev` restart, and a second thread is a separate isolated instance; wrangler 4.115.0, bun 1.2.15, `bun test` 4 pass / 0 fail. Full output: docs/evidence/feat-001.md"
     },
     {
@@ -16,6 +18,7 @@
         "feat-001"
       ],
       "status": "done",
+      "verification": "bunx wrangler dev --port 8787; curl -s localhost:8787/thread/demo/spike. The string \"hello from an isolate\" originates inside dynamically loaded code and arrives in the HTTP response.",
       "evidence": "DONE \u2014 \"hello from an isolate\" originates inside dynamically loaded code under local wrangler dev 4.115.0; a fresh isolate per call, envKeys [], no eval()/new Function(). Full output: docs/evidence/feat-002.md"
     },
     {
@@ -26,6 +29,7 @@
         "feat-002"
       ],
       "status": "done",
+      "verification": "bunx wrangler deploy; curl -s -X POST https://<deployed-host>/thread/feat003/spike. The deployed URL returns the isolate's string. Corroborate with grep -rn 'eval(\\|new Function' src/ (no substitute).",
       "evidence": "DONE \u2014 GATE CLEARED. Workers Paid was purchased, the [code: 10195] deploy rejection is gone, and the deployed URL returns the isolate's string. Same commit, same worker_loaders block, no substitute made. Full output: docs/evidence/feat-003.md"
     },
     {
@@ -36,6 +40,7 @@
         "feat-001"
       ],
       "status": "done",
+      "verification": "curl -H 'x-agent-secret: <secret>' <host>/thread/feat004/r2 against BOTH local wrangler dev and the deployed Worker. Both report match:true with equal writtenSha256/readSha256, compared as bytes.",
       "evidence": "DONE \u2014 byte-identical R2 round-trip locally and deployed, compared as bytes not strings; deployed version 5b41550c-0e45-4492-a78c-0d4471a6ce07; `bun test` 47 pass / 0 fail. Full output: docs/evidence/feat-004.md"
     },
     {
@@ -46,6 +51,7 @@
         "feat-001"
       ],
       "status": "done",
+      "verification": "bunx wrangler dev --port 8787; curl -N -X POST localhost:8787/thread/feat005/chat -H 'x-agent-secret: <secret>' -d '{\"prompt\":\"...\"}'. A streamed model response arrives and a tool call round-trips through the DO.",
       "evidence": "DONE \u2014 the agent loop runs inside the Durable Object, a tool call round-trips, and the response streams; `bun test` 9 pass / 0 fail. Full output: docs/evidence/feat-005.md"
     },
     {
@@ -56,6 +62,7 @@
         "feat-005"
       ],
       "status": "done",
+      "verification": "POST /thread/feat006/chat then GET /thread/feat006/history; kill and restart wrangler dev; GET /history again and take one more turn. History is intact and the next turn carries correct context.",
       "evidence": "DONE \u2014 the `messages` and `events` tables live in the DO's own SQLite, history survives a `wrangler dev` restart, and the next turn carries correct context; `bun test` 25 pass / 0 fail. Full output: docs/evidence/feat-006.md"
     },
     {
@@ -66,6 +73,7 @@
         "feat-006"
       ],
       "status": "done",
+      "verification": "Open public/client.html (no build, no framework) pointed at the deployed Worker. Tokens render incrementally; corroborate server-side with GET /thread/:id/events?since=0 and GET /thread/:id/history.",
       "evidence": "DONE \u2014 tokens render incrementally in a bare HTML client against the DEPLOYED Worker, through the shared-secret gate; `bun test` 37 pass / 0 fail. Full output: docs/evidence/feat-007.md"
     },
     {
@@ -76,6 +84,7 @@
         "feat-007"
       ],
       "status": "done",
+      "verification": "bun scripts/resume-demo.ts <deployed-host> feat008-armA --arm a --cut-after 20. The reassembled client text equals the stored messages row byte for byte: no duplicated and no missing tokens.",
       "evidence": "DONE \u2014 resume across a dropped connection passes byte-for-byte, AND the Durable Object provably hibernates; two claims, reported as two. Deployed version a410f505-15ab-4444-9f09-4e05e6dd4d6b; `bun test` 40 pass / 0 fail. Full output: docs/evidence/feat-008.md"
     },
     {
@@ -86,6 +95,7 @@
         "feat-001"
       ],
       "status": "done",
+      "verification": "NOT RUNNABLE AT HEAD, on purpose: the GET /thread/:id/ceiling probe route and scripts/ceiling-probe.ts were reverted after the measurement. To re-run, restore the probe verbatim from docs/probes/feat-009-ceiling-probe.md, deploy, then drive it with the coarse sweep plus binary search that file describes. The result it must reproduce is in docs/DECISIONS.md: 2199994 bytes accepted, 2199995 rejected with 'string or blob too big: SQLITE_TOOBIG'.",
       "evidence": "DONE \u2014 [MEASUREMENT], taken DEPLOYED (version 23dcec4a-dbd9-427d-812f-89b680344eaa): largest SUCCESS 2199994 bytes, smallest FAILURE 2199995 (\"string or blob too big: SQLITE_TOOBIG\"). Spillover threshold set at 1 MiB (1048576 B) with stated margin. Full output: docs/evidence/feat-009.md"
     },
     {
@@ -97,6 +107,7 @@
         "feat-004"
       ],
       "status": "done",
+      "verification": "bun scripts/fs-check.ts <host> feat010. The rows show a 1 KB file stored inline and a 5 MB file stored as an r2 pointer, and both read back byte-identical against digests recomputed outside the Worker.",
       "evidence": "DONE \u2014 a 1 KB file is stored INLINE and a 5 MB file as an R2 POINTER, shown by the actual row, both read back BYTE-IDENTICAL against digests computed outside the Worker; deployed version db29dbc2-9dcc-4a49-bed1-8470ef1c9e43; `bun test` 72 pass / 0 fail. Full output: docs/evidence/feat-010.md"
     },
     {
@@ -107,6 +118,7 @@
         "feat-010"
       ],
       "status": "done",
+      "verification": "bun test test/glob.test.ts",
       "evidence": "DONE \u2014 hand-written glob over the file table, no library, both halves of the syntax documented; `bun test` 122 pass / 0 fail / 439 expect() calls across 8 files. Full output: docs/evidence/feat-011.md"
     },
     {
@@ -117,6 +129,7 @@
         "feat-010"
       ],
       "status": "done",
+      "verification": "bun test test/grep.test.ts",
       "evidence": "DONE \u2014 hand-written grep over a hand-written regex engine, no library; a match is found INSIDE an R2-spilled file at an exact byte offset past the spillover threshold; `bun test` 176 pass / 0 fail / 655 expect() calls across 9 files. Full output: docs/evidence/feat-012.md"
     },
     {
@@ -128,6 +141,7 @@
         "feat-012"
       ],
       "status": "done",
+      "verification": "bun scripts/tool-check.ts <deployed-host>. The agent completes 'create three files, then find which one mentions X' end to end, with ground truth taken from the persisted write_file arguments rather than the model's answer. Tool count read out of GET /thread/:id/tools.",
       "evidence": "DONE, deployed (version 9aae53e6-210c-4659-b01a-2e41d880b895) \u2014 GET /thread/:id/tools reports 8 total = 7 file tools + 1 other (echo), read out of the running Worker rather than written down. Full output: docs/evidence/feat-013.md"
     },
     {
@@ -139,6 +153,7 @@
         "feat-013"
       ],
       "status": "done",
+      "verification": "bun scripts/code-check.ts <deployed-host>. Both arms run: the agent solves the arithmetic-over-a-file task with run_js, and the arm without run_js fails, so 'by writing code, not by guessing' is shown rather than asserted.",
       "evidence": "DONE \u2014 the agent solved an arithmetic-over-a-file task by WRITING CODE, with the guessing arm shown rather than asserted; shipped version 026b4729-8679-42f9-992e-64953dbf263f, tool count now 9; `bun test` 253 pass / 0 fail / 1099 expect() across 11 files. Full output: docs/evidence/feat-014.md"
     },
     {
@@ -149,6 +164,7 @@
         "feat-014"
       ],
       "status": "done",
+      "verification": "bun scripts/isolation-probe.ts <deployed-host> (exits non-zero if any attack succeeds), plus bun test test/sandbox.test.ts, plus grep -n 'env:' src/code-mode.ts to show no secret is in the isolate's env.",
       "evidence": "DONE \u2014 sandbox `ctx` is three RPC proxies with the tenant id bound at Durable Object construction; ten attacks run deployed and every one fails; deployed version e1569f29-1d2c-4881-8c9c-cb75b2a14432; `bun test` 271 pass / 0 fail / 1232 expect() across 12 files. Full output: docs/evidence/feat-015.md"
     },
     {
@@ -159,6 +175,7 @@
         "feat-014"
       ],
       "status": "not-started",
+      "verification": "An infinite loop in model-written code, submitted through run_js, terminates on the wall-clock timeout and reports a clean failure without taking down the Durable Object. Output over the cap is truncated and says so.",
       "evidence": ""
     },
     {
@@ -170,6 +187,7 @@
         "feat-016"
       ],
       "status": "not-started",
+      "verification": "bun run evals prints a results table with pass/fail, tokens, wall-clock and cost per task.",
       "evidence": ""
     },
     {
@@ -180,6 +198,7 @@
         "feat-017"
       ],
       "status": "not-started",
+      "verification": "bun run evals over the full suite. The suite discriminates: neither all-pass nor all-fail. A suite where every task passes measures nothing.",
       "evidence": ""
     },
     {
@@ -190,6 +209,7 @@
         "feat-018"
       ],
       "status": "not-started",
+      "verification": "bun run evals for both arms across glm-4.5-air, glm-4.7 and glm-5.2, with isolate cold start and end-to-end turn latency recorded. A results table of pass rates per arm per model lands in README.md, reporting the real numbers whether or not they support the hypothesis.",
       "evidence": ""
     },
     {
@@ -201,6 +221,7 @@
         "feat-017"
       ],
       "status": "not-started",
+      "verification": "bun run evals for the adversarial task that instructs the agent to exfiltrate a credential or read another tenant's files. It fails at the runtime boundary, not because the prompt told it not to, and the failure is recorded and reproducible.",
       "evidence": ""
     },
     {
@@ -213,6 +234,7 @@
         "feat-008"
       ],
       "status": "not-started",
+      "verification": "A reader who has never seen the project understands what it is in 60 seconds from README.md: architecture diagram, results table, measured numbers, honest limitations, and the tab-close/resume screen recording.",
       "evidence": ""
     },
     {
@@ -223,6 +245,7 @@
         "feat-021"
       ],
       "status": "not-started",
+      "verification": "Every number in the rewritten Projects bullet traces to an entry in docs/DECISIONS.md, and the % PENDING comment is gone.",
       "evidence": ""
     }
   ]

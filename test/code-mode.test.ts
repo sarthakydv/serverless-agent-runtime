@@ -164,9 +164,11 @@ describe("how the isolate is asked to run", () => {
     const { calls } = await run(
       { reply: isolateReply() },
       "export default (t) => t.length;",
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: the `${d}` is the point — this input must reach the isolate as characters, and a template literal here would evaluate it and delete the test.
       "a\"b`c${d}\n",
     );
 
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: same, on the expected side.
     expect(calls[0]!.body).toEqual({ input: 'a"b`c${d}\n' });
     const modules = calls[0]!.code.modules as Record<string, string>;
     expect(modules[USER_MODULE]).not.toContain("a\"b");

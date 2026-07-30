@@ -1,0 +1,65 @@
+name: CI
+
+# Everything here runs with no `.dev.vars`, no Cloudflare account and no network
+# beyond the npm registry. That boundary is not assumed — it was established by
+# moving `.dev.vars` out of the tree and re-running the suite: 271 pass / 0 fail,
+# and `grep -rn 'https\?://' test/` returns nothing, so no test reaches a host.
+#
+# WHAT THIS WORKFLOW THEREFORE DOES NOT COVER. Roughly half of this project's
+# evidence comes from a deployed Worker, and none of that half can run here:
+#
+#   - `wrangler dev` / `wrangler deploy` — needs a Cloudflare account, and the
+#     Worker Loader binding needs Workers Paid (see feat-003's GATE entry in
+#     docs/DECISIONS.md).
+#   - Anything in `scripts/` that takes a host: fs-check, tool-check, code-check,
+#     sandbox-probe, isolation-probe, resume-demo, eviction-probe, ctx-fs-turn,
+#     raw-ws, ws-client. They need a deployed URL plus AGENT_SHARED_SECRET, and
+#     several spend GLM tokens against z.ai.
+#   - The Worker Loader half of `run_js`, and the RPC boundary half of the
+#     isolation claim. There is no Worker Loader and no RPC layer under
+#     `bun test` at all — `test/preload.ts` says exactly what its stand-in for
+#     `cloudflare:workers` is and is not evidence for.
+#
+# So a green run here means the units, the types, the lint rules and the two
+# harness invariants hold. It does not mean the deployed claims still hold; those
+# are re-run by hand and pasted into `docs/evidence/`. Each feature's
+# `verification` field in `feature_list.json` names the command that decides it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.15
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Tests
+        run: bun test
+
+      # The tracker is a harness component, not a notepad: every feature carries
+      # a verification command, no `done` feature has an empty evidence field,
+      # and at most one feature is in progress.
+      - name: Feature tracker
+        run: bun scripts/check-feature-list.ts feature_list.json --wip-max 1
+
+      # docs/DECISIONS.md is append-only and its index is generated. A stale
+      # index is worse than none, because it is trusted.
+      - name: Decisions index
+        run: bun scripts/decisions-index.ts --check

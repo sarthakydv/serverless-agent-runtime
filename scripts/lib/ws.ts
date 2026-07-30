@@ -26,7 +26,7 @@
 /** One decoded text frame, with the offset it arrived at. */
 export interface ReceivedEvent {
   /** The parsed JSON body of the frame. */
-  // biome-ignore lint: the wire vocabulary is validated by the server, not here.
+  // `any` on purpose: the wire vocabulary is validated by the server, not here.
   event: any;
   /** Milliseconds since this connection's `t0`. */
   atMs: number;
@@ -300,7 +300,6 @@ export class RawWebSocket {
         const whole = this.fragments.reduce(concat, new Uint8Array(0));
         this.fragments = [];
         this.deliver(new TextDecoder().decode(whole));
-        continue;
       }
       // Binary or reserved: the server never sends either.
     }

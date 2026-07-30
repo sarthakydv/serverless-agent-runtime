@@ -119,10 +119,6 @@ function literalPred(code: number): Pred {
   return { negate: false, items: [{ negate: false, ranges: [[code, code]] }] };
 }
 
-function rangesPred(ranges: Range[], negate: boolean): Pred {
-  return { negate: false, items: [{ negate, ranges }] };
-}
-
 /** `.` — any code point except LF. Line-oriented callers never feed it one. */
 function anyPred(): Pred {
   return { negate: true, items: [{ negate: false, ranges: NEWLINE }] };

@@ -1,5 +1,28 @@
 #!/bin/bash
-set -e
+# Deliberately NOT `set -e`: this script runs several independent checks and the
+# point is to run all of them and then report. `set -e` plus `|| echo "FAILED"`
+# — the shape this file used to have — swallows every failure, because the `||`
+# makes the whole command succeed. A green run then means nothing. Failures are
+# counted instead, and the exit status is the count.
+set -uo pipefail
+
+FAILURES=0
+
+fail() {
+  echo "FAILED: $1"
+  FAILURES=$((FAILURES + 1))
+}
+
+# Run a check, print its output, and record a failure if it exits non-zero.
+run_check() {
+  local label="$1"
+  shift
+  if ! "$@"; then
+    fail "$label"
+  fi
+}
+
+cd "$(dirname "$0")" || exit 1
 
 echo "=== Serverless Agent Runtime — session init ==="
 echo ""
@@ -10,23 +33,26 @@ if [ ! -f package.json ]; then
   echo ""
 else
   echo "=== bun install ==="
-  bun install
+  run_check "bun install" bun install
 
   echo "=== typecheck ==="
-  bun run typecheck || echo "FAILED: typecheck"
+  run_check "typecheck" bun run typecheck
+
+  echo "=== lint ==="
+  run_check "lint" bun run lint
 
   echo "=== tests ==="
-  bun test || echo "FAILED: tests"
+  run_check "tests" bun test
 fi
 
 echo ""
 echo "=== Tracker state ==="
-CHECK="$(cd "$(dirname "$0")/.." && pwd)/scripts/check-feature-list.py"
-if [ -f "$CHECK" ]; then
-  python3 "$CHECK" feature_list.json --wip-max 1 || echo "FAILED: feature_list.json"
-else
-  echo "note: $CHECK not found — read feature_list.json's statuses directly."
-fi
+run_check "feature_list.json" bun scripts/check-feature-list.ts feature_list.json --wip-max 1
+
+echo ""
+echo "=== Decisions index ==="
+run_check "decisions index (run: bun scripts/decisions-index.ts)" \
+  bun scripts/decisions-index.ts --check
 
 echo ""
 echo "=== Secrets check ==="
@@ -38,6 +64,11 @@ else
 fi
 
 echo ""
+if [ "$FAILURES" -ne 0 ]; then
+  echo "=== Verification FAILED — $FAILURES check(s) above ==="
+  exit 1
+fi
+
 echo "=== Verification Complete ==="
 echo ""
 echo "Next steps:"

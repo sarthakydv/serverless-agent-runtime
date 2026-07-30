@@ -123,7 +123,7 @@ function open(onEvent?: (e: any, atMs: number) => void): Promise<RawWebSocket> {
 
 /** Text blocks of one stored assistant message, joined. */
 function assistantText(message: any): string {
-  if (!message || message.role !== "assistant") return "";
+  if (message?.role !== "assistant") return "";
   return (message.content ?? [])
     .filter((block: any) => block.type === "text")
     .map((block: any) => block.text)

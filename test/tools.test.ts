@@ -213,7 +213,7 @@ describe("the surface itself — what the model is handed", () => {
     const modes = Object.fromEntries(
       thread.map((tool) => [tool.name, tool.executionMode ?? null]),
     );
-    expect(modes["echo"]).toBeNull();
+    expect(modes.echo).toBeNull();
     expect(
       thread.filter((tool) => tool.executionMode === "sequential"),
     ).toHaveLength(8);
