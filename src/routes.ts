@@ -10,7 +10,14 @@ export type Route =
 
 export type ThreadAction = (typeof THREAD_ACTIONS)[number];
 
-const THREAD_ACTIONS = ["bump", "count", "spike", "chat"] as const;
+const THREAD_ACTIONS = [
+  "bump",
+  "count",
+  "spike",
+  "chat",
+  "history",
+  "events",
+] as const;
 
 function isThreadAction(value: string): value is ThreadAction {
   return (THREAD_ACTIONS as readonly string[]).includes(value);

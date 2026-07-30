@@ -2,9 +2,9 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-30 (session 3)
-**Active Feature:** none — feat-003 closed, the owed streaming measurement taken
-**Next Feature:** feat-006 — transcript and event schema
+**Last Updated:** 2026-07-30 (session 4)
+**Active Feature:** none — feat-006 closed
+**Next Feature:** feat-007 — WebSocket token streaming
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -47,6 +47,14 @@
       tool's counter lives in the DO's own SQLite, so the round-trip is provable
       rather than assertable. Built on `pi-agent-core`'s `Agent` class.
 
+- [x] **feat-006** — transcript and event schema. `messages` and `events` live
+      in the DO's own SQLite (`src/transcript.ts`). History survives a
+      `wrangler dev` restart and the next turn carries correct context, proved
+      with a negative control on a fresh thread. Every write is one
+      transaction; the one deliberate exception (write-through text deltas, for
+      feat-008's cursor) is documented rather than hidden, with a read-side
+      repair for torn turns. `usage` now rides on the `done` event.
+
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
       with this project is Dynamic Workers (1,000 unique/mo included, then
@@ -56,24 +64,25 @@
 
 ### What's In Progress
 
-- Nothing. feat-003 closed and the owed streaming measurement taken; no feature
-  is `in-progress`. **feat-006 has not been started** — it was deliberately left
-  for the next session.
+- Nothing. feat-006 closed; no feature is `in-progress`. **feat-007 has not been
+  started** — this session was scoped to feat-006 and nothing else.
 
 ### What's Next
 
-1. **feat-006** — transcript and event schema. The `WireEvent` vocabulary in
-   `src/wire.ts` was written to become rows in the `events` table, so that is
-   the natural seam. While in that file: **add `usage` to the `done` event.** The
-   protocol currently drops pi's per-message token counts, which is why this
-   session could measure the probe's spend but not `/chat`'s. feat-017 needs it.
-2. Then feat-007 → feat-008. **The blocking measurement is done and the answer
-   is favourable** — tokens really do trickle from a deployed Worker, so no
-   redesign is needed. One caveat carried forward: **verify streaming behaviour
-   deployed, not locally.** Local `wrangler dev` makes a correct incremental
-   stream look batched, so it will read as a feat-007 bug that is not there.
-3. feat-004 (R2) and feat-009 (SQLite ceiling) are now unblocked too — the
-   account is paid, so both of their "needs a plan" objections are gone.
+1. **feat-007** — WebSocket token streaming. The seam is already in place:
+   `Transcript.append` persists an event and returns its `seq` before the event
+   is emitted, and `/thread/:id/events?since=<seq>` is the replay query. What
+   feat-007 has to do is swap the NDJSON transport for a WebSocket and render
+   incrementally in a bare HTML client. **The streaming risk is resolved in
+   feat-005's favour** — the deployed SSE measurement is taken, tokens really do
+   trickle, feat-007's design holds and should not be re-litigated.
+2. **Verify streaming behaviour deployed, not locally.** Local `wrangler dev`
+   makes a correct incremental stream look batched, so it will read as a
+   feat-007 bug that is not there. (feat-006's own acceptance was necessarily
+   local — a process restart is — but it does not depend on arrival timing.)
+3. Then feat-008: hibernation and resume. The demo shot.
+4. feat-004 (R2) and feat-009 (SQLite ceiling) remain unblocked — the account is
+   paid, so both of their "needs a plan" objections are gone.
 
 ## Blockers / Risks
 
@@ -136,6 +145,17 @@
   batched locally.
 - **A deployed endpoint that spends money gets a gate before it gets a key.**
   `src/auth.ts`, fails closed. Auth stays out of scope otherwise.
+- **The transcript's atomicity exception is stated, not hidden.** A message row
+  and the events that complete it commit together; text deltas are written
+  through ahead of their message row because feat-008's cursor needs
+  token-granular durability. The window that opens is named in
+  `docs/ARCHITECTURE.md` and repaired on read by `repairTranscript`.
+- **`seq` lives in the events primary key, not in the payload**, and events are
+  persisted before they are emitted — a client is never shown a `seq` it could
+  not resume from.
+- **No `cost` field on the wire.** z.ai's coding plan publishes no per-token
+  rates, so `usage` carries token counts only. A zero would read as a measured
+  zero.
 - **Numbers come from our own measurements, never from the reference blog
   post.** The spillover threshold, tool count, and pass rates on the resume
   must be defensible under questioning.
@@ -148,7 +168,18 @@
   used to route around the gate. They would have made the deploy succeed while
   making the architecture claim false, which AGENTS.md rules out explicitly.
 
-## Files Modified This Session
+## Files Modified — session 4 (feat-006)
+
+- Added: `src/transcript.ts`, `test/transcript.test.ts`
+- Updated: `src/wire.ts` (`usage` on `done`, the `StreamedEvent` seq envelope),
+  `src/agent-thread.ts` (persist-then-emit, context restored from SQLite,
+  `history` / `eventsSince`), `src/routes.ts` + `src/index.ts` (two read-only
+  routes: `/thread/:id/history`, `/thread/:id/events?since=<seq>`),
+  `test/routes.test.ts`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`,
+  `feature_list.json`, `progress.md`, `session-handoff.md`
+- No dependencies added.
+
+## Files Modified — sessions 1–3
 
 - Added: `package.json`, `tsconfig.json`, `wrangler.jsonc`, `bun.lock`,
   `src/index.ts`, `src/env.ts`, `src/routes.ts`, `src/agent-thread.ts`,
@@ -179,6 +210,10 @@
       followed by a `done` event carrying the model's own restatement of that
       count. Second turn on the same thread read 2; first turn on another thread
       read 1.
+- [x] feat-006 — `messages: 4, events: 17` before killing `wrangler dev` and the
+      same after the restart. Turn 2 on the restarted process answered
+      `transcript-anchor-8812` / `1` from restored rows; the identical prompt on
+      a fresh thread answered *"This is our first interaction."*
 
 ## Notes for Next Session
 

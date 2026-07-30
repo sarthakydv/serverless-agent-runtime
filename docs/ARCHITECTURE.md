@@ -44,35 +44,60 @@ CREATE TABLE files (
 );
 CREATE INDEX files_parent ON files(parent);
 
--- Model-facing conversation.
+-- Model-facing conversation.   BUILT — src/transcript.ts (feat-006)
 CREATE TABLE messages (
   seq      INTEGER PRIMARY KEY AUTOINCREMENT,
-  role     TEXT NOT NULL,
-  content  TEXT NOT NULL,      -- JSON
+  role     TEXT NOT NULL,      -- 'user' | 'assistant' | 'toolResult'
+  content  TEXT NOT NULL,      -- JSON: the complete AgentMessage
   ts       INTEGER NOT NULL
 );
 
--- Client-facing stream. The mirror.
+-- Client-facing stream. The mirror.   BUILT — src/transcript.ts (feat-006)
 CREATE TABLE events (
   seq      INTEGER PRIMARY KEY AUTOINCREMENT,
-  type     TEXT NOT NULL,      -- 'token' | 'tool_start' | 'tool_end' | 'done' | 'error'
-  payload  TEXT NOT NULL,      -- JSON
+  type     TEXT NOT NULL,      -- the WireEvent tag, denormalized out of payload
+  payload  TEXT NOT NULL,      -- JSON: the complete WireEvent
   ts       INTEGER NOT NULL
 );
 ```
 
+`content` holds the whole serialized `AgentMessage`, not only its text: restoring
+context needs the tool-call ids (the provider rejects a tool result whose id has
+no matching call), the stop reasons, and the per-message token `usage`. `role`
+and `type` are denormalized so either table can be read without parsing JSON.
+
+The event tags are the `WireEvent` union in `src/wire.ts` — `start`, `text`,
+`thinking`, `tool_call`, `tool_result`, `done`, `error` — not the placeholder
+names this file guessed before the code existed.
+
 ### The dual-transcript mirror
 
-Two views of the same turn, written in the **same transaction**:
+Two views of the same turn:
 
 - `messages` — what the model sees on the next request.
 - `events` — what the browser renders, at token granularity.
+
+Every write goes through one `append()`, which is exactly one SQLite
+transaction. **A message row and the events that complete it are never split
+across two transactions** — the `start` event commits with the user message, and
+a `tool_result` event commits with its tool-result message.
+
+**The exception, stated rather than hidden:** text deltas are committed as they
+arrive, ahead of the assistant message row they will belong to. The resume
+cursor needs token-granular durability — a client reconnecting mid-message can
+only replay what is committed. So a crash between the last delta and the end of
+the message can leave committed events whose message row never lands. That is
+repaired on read: `repairTranscript()` drops empty assistant messages and
+trailing assistant messages whose tool calls were never answered.
 
 Resumption is a cursor, not a protocol. The client reconnects with
 `{resume: lastSeq}`; the DO replays `events WHERE seq > lastSeq` and then
 continues live. Because `seq` is server-authoritative and monotonic, replay is
 idempotent — a client that reconnects three times mid-turn sees each token
-exactly once.
+exactly once. `seq` lives in the primary key rather than in the payload, so a
+replayed event and a live one carry the same number from the same source, and
+events are persisted **before** they are emitted: a client is never shown a `seq`
+it could not resume from.
 
 This is also what makes hibernation safe. The DO can be evicted from memory
 between tokens; the WebSocket survives via the Hibernation API and the event

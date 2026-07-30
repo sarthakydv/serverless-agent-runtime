@@ -7,9 +7,10 @@
   per-request isolates instead of bash.
 - **Current status:** **M0 is complete.** Its blocker (Worker Loaders needing
   Workers Paid) was bought out; feat-003's gate passes on the deployed URL. M1 is
-  underway — the agent loop runs inside the DO, locally and deployed — and the
-  measurement that gated feat-007/feat-008 has been taken and came back
-  favourable.
+  half done — the agent loop runs inside the DO (feat-005), and the conversation
+  now persists in the DO's SQLite and survives a restart (feat-006). The
+  measurement that gated feat-007/feat-008 was taken and came back favourable.
+  **Next is feat-007** (WebSocket streaming), then feat-008 (the demo shot).
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
   version `e1bfa0b8-a98c-49d1-9114-fe0072986f93`. Every route except `/health`
@@ -24,7 +25,8 @@
 | feat-003 Worker Loader, deployed **[GATE]** | **done** | gate cleared; `envKeys: []` confirmed on real infrastructure |
 | feat-004 R2 reachability | not-started | **now possible** — account is paid |
 | feat-005 Agent loop in the DO | **done** | streamed turn + tool round-trip, proved locally and deployed |
-| feat-006 Transcript + event schema | not-started | **next** |
+| feat-006 Transcript + event schema | **done** | history survives a `wrangler dev` restart; turn 2 carries context |
+| feat-007 WebSocket streaming | not-started | **next** — design holds, streaming risk resolved |
 | feat-009 SQLite row ceiling | not-started | **now possible** — account is paid |
 
 ## feat-003: the gate is cleared
@@ -86,6 +88,51 @@ finding. Chase it if it reappears.
 | Tool ran in the DO | second turn, same thread | `2` — the counter is a DO SQLite row |
 | Thread isolation, agent | first turn, other thread | `1` — separate DO |
 | Model selection | `{"model":"glm-4.5-air"}` | `{"type":"start","model":"glm-4.5-air",…}`; unknown ids 400 |
+| Transcript survives a restart | turn, `pkill wrangler dev`, restart, `/history` | `messages:4 events:17` before, identical after |
+| Next turn carries context | turn 2 on the restarted process | recovered `transcript-anchor-8812` and `1` from stored rows |
+| Negative control | identical prompt, fresh thread | *"This is our first interaction."* |
+| One transaction per write | `ts` of paired rows read back out of the tables | `start`+user equal; `tool_result`+toolResult equal |
+| Transaction rolls back | `bun:sqlite`-backed unit test, event fails to serialize | neither the message row nor the event lands |
+
+## feat-006 — what was built
+
+`src/transcript.ts`. The `messages` and `events` tables from
+`docs/ARCHITECTURE.md`, in the DO's own SQLite, plus the single write path
+everything goes through. `/chat` now loads its context from those rows instead of
+starting empty, so a cold Durable Object reconstructs the conversation.
+
+- **`messages.content` is the complete serialized `AgentMessage`**, not just its
+  text — restoring context needs the tool-call ids (the provider rejects a tool
+  result whose id has no matching call), the stop reasons, and the per-message
+  `usage`. `events.payload` is the complete `WireEvent` the same way.
+- **`seq` is the resume cursor, and it is the events primary key, not a payload
+  field.** A replayed event and a live one carry the same number from the same
+  source. Events are **persisted before they are emitted**, so a client is never
+  shown a `seq` it could not resume from. `seq` now rides on every NDJSON line.
+- **What is atomic, precisely.** Every write is one `Transcript.append` = one
+  SQLite transaction, and a message row never splits from the events that
+  complete it (`start`+user message; `tool_result`+tool-result message — both
+  verified by equal `ts` read back out of the tables). **The deliberate
+  exception:** text deltas commit as they arrive, ahead of the assistant message
+  row, because feat-008's cursor needs token-granular durability. A crash between
+  the last delta and `message_end` can therefore leave events whose message row
+  never lands. `repairTranscript()` fixes that on read — drops empty assistant
+  messages and trailing assistant messages with unanswered tool calls, keeps a
+  trailing user message.
+- **`usage` on the `done` event**, as the last handoff required. Summed over
+  every provider request in the turn, with a `requests` count. **No `cost`
+  field** — the coding plan publishes no rates and a zero would read as a
+  measured zero. feat-017 gets counts, not dollars.
+- **Two read-only routes**, so the persistence can be inspected rather than
+  trusted: `GET /thread/:id/history` and `GET /thread/:id/events?since=<seq>`.
+  Both gated like everything else.
+
+**Feature spend:** 1 392 tokens on `glm-4.7` (644 + 411 + 337). The first `/chat`
+turns whose spend could be accounted for at all — which is what `usage` was for.
+
+**What feat-006 does NOT establish:** local `wrangler dev` only; nothing measured
+deployed; hibernation untested (the DO was killed with the process, not evicted
+while idle with a socket open — that is feat-008).
 
 ## feat-005 — what was built
 
@@ -223,9 +270,9 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 
 **Everything.** The account is paid, so no feature is gated on plan any more.
 
-- **feat-006 → feat-008 is the rest of M1** — transcript schema, WebSocket
-  streaming, hibernation/resume. feat-008 is the demo shot. This is the
-  recommended path and nothing blocks it.
+- **feat-007 → feat-008 is the rest of M1** — WebSocket streaming, then
+  hibernation/resume. feat-008 is the demo shot. This is the recommended path
+  and nothing blocks it.
 - **feat-004 (R2) is now possible.** Its done-criteria needs a *deployed* R2
   round-trip, which is exactly what it could not have before. The "did the
   account need a card?" question it was meant to answer is already settled: a
@@ -240,6 +287,11 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 ## Decisions Made
 
 - **No substitute for the Worker Loader**, at any point, for any reason.
+- **The transcript's atomicity exception is stated, not hidden.** Write-through
+  deltas buy feat-008's cursor and cost a crash window; both are written down,
+  and the window is repaired on read rather than assumed away.
+- **No `cost` field on the wire.** The coding plan publishes no per-token rates,
+  so `usage` carries token counts only.
 - **No faked token streaming.** See the finding above — now also unnecessary,
   since deployed streams really do trickle.
 - **Streaming gets verified deployed, not locally.** Measured, not assumed.
@@ -285,15 +337,24 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 
 ## Recommended Next Step
 
-**feat-006 — transcript and event schema.** `src/wire.ts` was written with that
-seam in mind. Its acceptance check (kill and restart `wrangler dev`, history
-intact, next turn carries correct context) is fully local.
+**feat-007 — WebSocket token streaming.** Replace the POST transport with a
+WebSocket; tokens render incrementally in a bare HTML client.
 
-Two things to fold in while in `src/wire.ts`:
+Most of the plumbing already exists from feat-006 and should not be rebuilt:
 
-1. **Add `usage` to the `done` event.** pi's final assistant message carries
-   per-message token counts and the wire protocol drops them. That gap is why the
-   streaming probe could account for its own spend but not `/chat`'s, and
-   feat-017 has to account for 90 eval runs.
-2. The `~16 KB` measurement is **already taken** — do not re-take it as the first
-   step of feat-007, as the previous handoff instructed. It is resolved.
+1. `Transcript.append` persists an event and hands back its `seq` **before** the
+   event goes out, and `AgentThread.eventsSince(seq)` is the replay query. The
+   `commit(...)` helper inside `AgentThread.fetch` is the piece to point at a
+   socket instead of a `TransformStream`.
+2. Every NDJSON line already carries `seq`, so the client can track `lastSeq`
+   from day one — that is what feat-008 resumes from.
+3. **The ~16 KB SSE measurement is already taken and resolved in feat-005's
+   favour.** Do not re-take it and do not re-litigate feat-007's design: tokens
+   really do trickle from a deployed Worker.
+4. **Verify streaming deployed, not locally.** Local `wrangler dev` makes a
+   correct incremental stream look batched. This is the one carried-forward
+   process trap.
+
+Also still open and independent of M1: feat-004 (R2 round-trip) and feat-009
+(the SQLite row ceiling, which is a `[MEASUREMENT]` and should be taken against a
+deployed DO).

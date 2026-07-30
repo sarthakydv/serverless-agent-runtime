@@ -791,3 +791,151 @@ not been.
 **Still open:** feat-006's transcript persistence, feat-007's WebSocket, and
 feat-008's hibernation are all unbuilt. This says the loop deploys, not that M1
 is finished.
+
+## 2026-07-30 — feat-006: transcript and event schema
+
+**What was built.** `src/transcript.ts` — the `messages` and `events` tables
+from `docs/ARCHITECTURE.md`, in the Durable Object's own SQLite, plus the one
+write path everything goes through. `/chat` now restores its context from those
+rows instead of starting empty.
+
+### Design decisions, and what they cost
+
+**`messages.content` holds the complete serialized `AgentMessage`, not just its
+text.** Restoring context needs the tool-call ids (the provider rejects a
+tool-result message whose id has no matching call), the stop reasons, and the
+per-message `usage`. `role` is denormalized into its own column so the table
+reads without parsing. `events.payload` holds the complete `WireEvent` the same
+way; `type` is denormalized alongside it.
+
+**`seq` is the resume cursor and it lives in the primary key, not in the
+payload.** A replayed event and a live one therefore carry the same number from
+the same source. Events are **persisted before they are emitted**, so a client is
+never shown a `seq` it could not resume from.
+
+**Exactly what is atomic — stated precisely, because the acceptance criterion
+says "one transaction per write" and the honest answer has an edge.**
+
+Every write goes through `Transcript.append`, which opens exactly one SQLite
+transaction. A message row and the events that complete it are never split
+across two transactions. Two pairings occur naturally and are visible in the
+data below: the `start` event commits with the user message row, and the
+`tool_result` event commits with the tool-result message row.
+
+What is deliberately *not* atomic: **text deltas are committed as they arrive,
+ahead of the assistant message row they will belong to.** feat-008's resume
+cursor needs token-granular durability — a client reconnecting mid-message can
+only replay what is committed. The cost is a real window: a crash between the
+last delta and `message_end` leaves committed events whose message row never
+lands. That is repaired on read, not papered over — `repairTranscript()` drops
+empty assistant messages and trailing assistant messages whose tool calls were
+never answered. A trailing *user* message is kept; consecutive user messages are
+legal and silently discarding something the user typed would be worse.
+
+**`usage` was added to the `done` event**, as the session-3 handoff asked. It
+sums every provider request in the turn (a turn with tool calls makes more than
+one) and reports `requests` alongside the counts. **There is no `cost` field, on
+purpose** — z.ai's coding plan publishes no per-token rates, `src/model.ts`
+carries `cost: 0`, and any dollar figure derived from it would be fiction.
+feat-017 gets the raw counts and has to price them another way.
+
+### Acceptance — T1.2 / feat-006
+
+`wrangler dev 4.115.0` on port 8787, `glm-4.7`, thread `feat006`.
+
+Turn 1, before any restart:
+
+```
+$ curl -sN -X POST localhost:8787/thread/feat006/chat -H "x-agent-secret: …" \
+    -d '{"prompt":"Use the echo tool to echo exactly: transcript-anchor-8812"}'
+{"type":"start","model":"glm-4.7","thread":"feat006","seq":1}
+{"type":"tool_call","toolCallId":"tool-f552b05d…","toolName":"echo","args":{"text":"transcript-anchor-8812"},"seq":2}
+{"type":"tool_result","toolCallId":"tool-f552b05d…","toolName":"echo","isError":false,"result":{"echoed":"transcript-anchor-8812","echoCallsInThisThread":1},"seq":3}
+{"type":"text","delta":"The echo","seq":4}
+… 12 more text deltas, seq 5–16 …
+{"type":"done","text":"The echoed text is \"transcript-anchor-8812\" and echoCallsInThisThread is 1.","echoCalls":1,"stopReason":"stop","usage":{"input":606,"output":38,"cacheRead":0,"cacheWrite":0,"totalTokens":644,"requests":2,"reasoning":0},"seq":17}
+```
+
+`$ curl -s localhost:8787/thread/feat006/history` →
+`{'thread': 'feat006', 'messages': 4, 'events': 17, 'lastEventSeq': 17, 'contextMessages': 4, 'echoCalls': 1}`
+with rows `1 user`, `2 assistant`, `3 toolResult`, `4 assistant`.
+
+**Kill and restart:**
+
+```
+$ pkill -f 'wrangler dev --port 8787'
+$ curl -s -m 2 localhost:8787/health        -> SERVER DOWN (expected)
+$ bunx wrangler dev --port 8787             (fresh process, same .wrangler/state)
+$ curl -s localhost:8787/thread/feat006/history
+{'thread': 'feat006', 'messages': 4, 'events': 17, 'lastEventSeq': 17, 'contextMessages': 4, 'echoCalls': 1}
+```
+
+**History intact.** Turn 2, on the restarted process:
+
+```
+$ curl -sN -X POST localhost:8787/thread/feat006/chat -H "x-agent-secret: …" \
+    -d '{"prompt":"Do not call any tool. Answer only from this conversation: what exact text did you echo earlier, and what echoCallsInThisThread value did the tool return?"}'
+{"type":"start","model":"glm-4.7","thread":"feat006","seq":18}
+{"type":"done","text":"I echoed the text \"transcript-anchor-8812\" and the tool returned echoCallsInThisThread with a value of 1.","echoCalls":1,"stopReason":"stop","usage":{"input":382,"output":29,"cacheRead":0,"cacheWrite":0,"totalTokens":411,"requests":1,"reasoning":0},"seq":35}
+```
+
+The model recovered both `transcript-anchor-8812` and `1`. Neither is in the
+prompt; both exist only in rows written before the process was killed.
+
+**Negative control — the same question on a fresh thread:**
+
+```
+$ curl -sN -X POST localhost:8787/thread/feat006-control/chat … (identical prompt)
+{"type":"start","model":"glm-4.7","thread":"feat006-control","seq":1}
+{"type":"done","text":"I haven't called the echo tool yet in this conversation, so there is no earlier echoed text or echoCallsInThisThread value to report. This is our first interaction.","echoCalls":0,"stopReason":"stop","usage":{"input":302,…,"totalTokens":337,"requests":1},"seq":19}
+```
+
+Without the transcript the model has nothing. That is what rules out the answer
+having come from the prompt or from the system prompt.
+
+**Second kill/restart, to show persistence is not a one-off:** counts read
+`messages: 6, events: 35, contextMessages: 6` immediately before the kill and
+identically after the restart, with the last stored message still carrying the
+turn-2 text verbatim.
+
+### Same-transaction check, read back out of the tables
+
+`ts` is stamped once per `append` call, so rows sharing a `ts` were written by
+one commit:
+
+| | event `ts` | message `ts` | equal |
+|---|---|---|---|
+| `start` + user message | 1785423253605 | 1785423253605 | **yes** |
+| `tool_result` + toolResult message | 1785423256379 | 1785423256379 | **yes** |
+
+The text deltas (`seq` 4–16, `ts` 1785423261354, …355, …) each carry their own
+`ts` — that is the write-through path described above, visible rather than
+claimed.
+
+### Rollback, tested rather than asserted
+
+`test/transcript.test.ts` runs the store against a real SQLite engine
+(`bun:sqlite`) rather than a mock, so `transactionSync` is genuinely exercised. A
+write of `{messages: [good], events: [unserializable]}` throws while serializing
+the event — *after* the message row has been inserted inside the transaction —
+and the table afterwards contains neither. Not "one message and no event":
+nothing.
+
+### Token spend for this feature
+
+**1 392 tokens** total against `glm-4.7` — turn 1: 644 (606 prompt / 38
+completion, 0 reasoning), turn 2: 411 (382 / 29), negative control: 337 (302 /
+35). No dollar figure, for the reason given above. These are the first `/chat`
+turns whose spend could be accounted for at all, which was the point of adding
+`usage`.
+
+### What this does NOT establish
+
+Local `wrangler dev` only — the acceptance check is a process restart, which is
+inherently local. Nothing here was measured on the deployed Worker, and per the
+session-3 finding, **streaming granularity must not be judged from these local
+runs.** The delta `seq` numbering above shows the events were recorded
+individually; it says nothing about when they arrived.
+
+Hibernation is not tested. The DO was killed with the process, not evicted while
+idle with a socket open. That is feat-008's check.

@@ -6,7 +6,20 @@ import { runSpike, type SpikeResult } from "./isolate";
 import { resolveModel } from "./model";
 import { streamFn } from "./stream";
 import { createEchoTool } from "./tools/echo";
-import { encodeWireEvent, type WireEvent } from "./wire";
+import {
+  Transcript,
+  type StoredEvent,
+  type StoredMessage,
+  type TranscriptWrite,
+} from "./transcript";
+import {
+  addUsage,
+  emptyTurnUsage,
+  encodeWireEvent,
+  type StreamedEvent,
+  type TurnUsage,
+  type WireEvent,
+} from "./wire";
 
 const SYSTEM_PROMPT = [
   "You are a coding agent running inside a Cloudflare Durable Object.",
@@ -27,6 +40,7 @@ const SYSTEM_PROMPT = [
  */
 export class AgentThread extends DurableObject<Env> {
   readonly tenantId: string;
+  private readonly transcript: Transcript;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -42,6 +56,11 @@ export class AgentThread extends DurableObject<Env> {
         value  INTEGER NOT NULL
       );
     `);
+
+    // Creates the `messages` and `events` tables if they are not there yet.
+    // Runs on every wake, which is cheap and is what makes a cold DO able to
+    // serve history without a separate migration step.
+    this.transcript = new Transcript(ctx.storage);
   }
 
   /** Increment the thread counter and return the new value. */
@@ -112,7 +131,7 @@ export class AgentThread extends DurableObject<Env> {
     const encoder = new TextEncoder();
     let streamOpen = true;
 
-    const emit = async (event: WireEvent): Promise<void> => {
+    const send = async (event: StreamedEvent): Promise<void> => {
       if (!streamOpen) return;
       try {
         await writer.write(encoder.encode(encodeWireEvent(event)));
@@ -123,6 +142,39 @@ export class AgentThread extends DurableObject<Env> {
       }
     };
 
+    // Events waiting for the message row they complete. `hold` defers an event
+    // to the next transaction; every transaction writes held events first, so
+    // an event can never be committed or sent out of sequence.
+    let held: WireEvent[] = [];
+    const hold = (event: WireEvent): void => {
+      held.push(event);
+    };
+
+    /**
+     * The only write path. One `Transcript.append` is one SQLite transaction,
+     * so a message row and the events that complete it commit together or not
+     * at all.
+     *
+     * Persist first, send second. The client is never shown a `seq` that is not
+     * already durable and therefore not already resumable.
+     */
+    const commit = async (write: TranscriptWrite): Promise<void> => {
+      const events =
+        held.length > 0
+          ? [...held, ...(write.events ?? [])]
+          : (write.events ?? []);
+      held = [];
+      const { eventSeqs } = this.transcript.append({
+        messages: write.messages,
+        events,
+      });
+      for (let i = 0; i < events.length; i++) {
+        await send({ ...events[i]!, seq: eventSeqs[i]! });
+      }
+    };
+
+    const usage = emptyTurnUsage();
+
     const agent = new Agent({
       streamFn,
       getApiKey: () => apiKey,
@@ -131,29 +183,43 @@ export class AgentThread extends DurableObject<Env> {
         systemPrompt: SYSTEM_PROMPT,
         model,
         tools: [createEchoTool((text) => this.recordEcho(text))],
+        // The context for this turn comes out of SQLite, not out of memory. A
+        // cold Durable Object — first request after a restart, an eviction, or
+        // a redeploy — reconstructs the whole conversation here.
+        messages: this.transcript.loadMessages(),
       },
     });
 
-    agent.subscribe((event) => this.forward(event, emit));
+    agent.subscribe((event) => this.forward(event, commit, hold, usage));
 
     const turn = (async () => {
       try {
-        await emit({ type: "start", model: model.id, thread: this.tenantId });
+        // Held, not sent: it commits in the same transaction as the user
+        // message, which the loop emits a moment later. The two are the same
+        // fact — this turn began — recorded in both tables.
+        hold({ type: "start", model: model.id, thread: this.tenantId });
         await agent.prompt(prompt);
 
         // The loop reports provider failures through state, not by throwing.
         if (agent.state.errorMessage) {
-          await emit({ type: "error", message: agent.state.errorMessage });
+          await commit({
+            events: [{ type: "error", message: agent.state.errorMessage }],
+          });
         }
 
-        await emit({
-          type: "done",
-          text: lastAssistantText(agent.state.messages),
-          echoCalls: this.read("echo_calls"),
-          stopReason: lastStopReason(agent.state.messages),
+        await commit({
+          events: [
+            {
+              type: "done",
+              text: lastAssistantText(agent.state.messages),
+              echoCalls: this.read("echo_calls"),
+              stopReason: lastStopReason(agent.state.messages),
+              usage,
+            },
+          ],
         });
       } catch (err) {
-        await emit({ type: "error", message: messageOf(err) });
+        await commit({ events: [{ type: "error", message: messageOf(err) }] });
       } finally {
         streamOpen = false;
         await writer.close().catch(() => {});
@@ -172,31 +238,59 @@ export class AgentThread extends DurableObject<Env> {
     });
   }
 
-  /** Translate pi's agent events into the wire vocabulary. */
+  /**
+   * Translate pi's agent events into the wire vocabulary and persist them.
+   *
+   * Which writes are paired, and why:
+   *
+   * - **deltas** are written through, one transaction each. They have no
+   *   message counterpart — a delta is a fragment, not a message — and the
+   *   resume cursor needs them durable as they arrive.
+   * - **`tool_call`** is written through. The assistant message that requested
+   *   it has already been committed by the time the tool starts.
+   * - **`tool_result`** is held, so it lands in the same transaction as the
+   *   tool-result message row the loop emits immediately after it. Same fact,
+   *   both tables, one commit.
+   * - **`message_end`** commits the message row together with anything held.
+   */
   private async forward(
     event: AgentEvent,
-    emit: (event: WireEvent) => Promise<void>,
+    commit: (write: TranscriptWrite) => Promise<void>,
+    hold: (event: WireEvent) => void,
+    usage: TurnUsage,
   ): Promise<void> {
     switch (event.type) {
       case "message_update": {
         const inner = event.assistantMessageEvent;
         if (inner.type === "text_delta") {
-          await emit({ type: "text", delta: inner.delta });
+          await commit({ events: [{ type: "text", delta: inner.delta }] });
         } else if (inner.type === "thinking_delta") {
-          await emit({ type: "thinking", delta: inner.delta });
+          await commit({ events: [{ type: "thinking", delta: inner.delta }] });
         }
         return;
       }
+      case "message_end": {
+        const message = event.message;
+        if ("role" in message && message.role === "assistant") {
+          addUsage(usage, message.usage);
+        }
+        await commit({ messages: [message] });
+        return;
+      }
       case "tool_execution_start":
-        await emit({
-          type: "tool_call",
-          toolCallId: event.toolCallId,
-          toolName: event.toolName,
-          args: event.args,
+        await commit({
+          events: [
+            {
+              type: "tool_call",
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              args: event.args,
+            },
+          ],
         });
         return;
       case "tool_execution_end":
-        await emit({
+        hold({
           type: "tool_result",
           toolCallId: event.toolCallId,
           toolName: event.toolName,
@@ -207,6 +301,33 @@ export class AgentThread extends DurableObject<Env> {
       default:
         return;
     }
+  }
+
+  /**
+   * The stored transcript for this thread. Read-only — it exists so the
+   * persistence can be inspected rather than taken on trust, and so feat-007's
+   * client has something to hydrate from.
+   */
+  history(): ThreadHistory {
+    const stored = this.transcript.storedMessages();
+    return {
+      thread: this.tenantId,
+      ...this.transcript.summary(),
+      /** Rows that survive repair — what the next turn will actually send. */
+      contextMessages: this.transcript.loadMessages().length,
+      echoCalls: this.read("echo_calls"),
+      transcript: stored,
+    };
+  }
+
+  /**
+   * Replay for a resuming client: every event after `seq`, with the commit
+   * timestamp. feat-008 flattens these into `StreamedEvent`s at send time; the
+   * timestamp is here because it is what shows which rows were written in the
+   * same transaction.
+   */
+  eventsSince(seq: number): StoredEvent[] {
+    return this.transcript.eventsSince(seq);
   }
 
   /**
@@ -236,6 +357,17 @@ export class AgentThread extends DurableObject<Env> {
       .toArray()[0];
     return row?.value ?? 0;
   }
+}
+
+/** What `GET /thread/:id/history` returns. */
+export interface ThreadHistory {
+  thread: string;
+  messages: number;
+  events: number;
+  lastEventSeq: number;
+  contextMessages: number;
+  echoCalls: number;
+  transcript: StoredMessage[];
 }
 
 function lastAssistantText(messages: AgentMessage[]): string {

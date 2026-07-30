@@ -27,6 +27,16 @@ describe("parseRoute", () => {
       threadId: "alpha",
       action: "chat",
     });
+    expect(parseRoute("/thread/alpha/history")).toEqual({
+      kind: "thread",
+      threadId: "alpha",
+      action: "history",
+    });
+    expect(parseRoute("/thread/alpha/events")).toEqual({
+      kind: "thread",
+      threadId: "alpha",
+      action: "events",
+    });
   });
 
   test("trailing slashes are tolerated", () => {

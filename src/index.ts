@@ -50,6 +50,25 @@ export default {
           return stub.fetch(request);
         }
 
+        // The persisted transcript, so feat-006's claim can be inspected
+        // instead of taken on trust.
+        if (route.action === "history") {
+          return json(await stub.history());
+        }
+
+        // The resume cursor's replay query: ?since=<seq>, default 0.
+        if (route.action === "events") {
+          const since = Number(url.searchParams.get("since") ?? "0");
+          if (!Number.isFinite(since) || since < 0) {
+            return json({ error: "`since` must be a non-negative number" }, 400);
+          }
+          return json({
+            thread: route.threadId,
+            since,
+            events: await stub.eventsSince(since),
+          });
+        }
+
         if (route.action === "spike") {
           const spike = await stub.spike();
           return json({
@@ -74,7 +93,8 @@ export default {
             error: "not found",
             routes: [
               "/health",
-              "/thread/:id/(bump|count|spike)",
+              "/thread/:id/(bump|count|spike|history)",
+              "/thread/:id/events?since=<seq>",
               "POST /thread/:id/chat",
             ],
           },
