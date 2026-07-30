@@ -31,18 +31,27 @@ never a parameter that flows through the model, the tools, or the sandbox.
 ### Tables
 
 ```sql
--- Filesystem. Content is inline below the threshold, in R2 above it.
+-- Filesystem. Content is inline at or below the threshold, in R2 above it.
+--                                        BUILT — src/fs/store.ts (feat-010)
 CREATE TABLE files (
   path     TEXT PRIMARY KEY,   -- absolute, normalized: /workspace/src/index.ts
   parent   TEXT NOT NULL,      -- for cheap ls
   kind     TEXT NOT NULL,      -- 'file' | 'dir'
   size     INTEGER NOT NULL,
   mtime    INTEGER NOT NULL,
-  storage  TEXT NOT NULL,      -- 'inline' | 'r2'
+  storage  TEXT NOT NULL,      -- 'inline' | 'r2' | 'none'
   content  BLOB,               -- non-null iff storage='inline'
-  r2_key   TEXT                -- non-null iff storage='r2'
+  r2_key   TEXT,               -- non-null iff storage='r2'
+  CHECK (kind IN ('file', 'dir')),
+  CHECK (   (storage = 'inline' AND content IS NOT NULL AND r2_key IS NULL
+                                AND kind = 'file')
+         OR (storage = 'r2'     AND content IS NULL     AND r2_key IS NOT NULL
+                                AND kind = 'file')
+         OR (storage = 'none'   AND content IS NULL     AND r2_key IS NULL
+                                AND kind = 'dir'))
 );
 CREATE INDEX files_parent ON files(parent);
+CREATE INDEX files_r2_key ON files(r2_key);
 
 -- Model-facing conversation.   BUILT — src/transcript.ts (feat-006)
 CREATE TABLE messages (
@@ -168,19 +177,47 @@ Rejected alternatives and their reasons are in `docs/DECISIONS.md`.
 
 ## Filesystem
 
-Files below the spillover threshold live in the `content` BLOB. Above it, the
-bytes go to R2 under `tenant/<id>/<hash>` and the row keeps only a pointer.
+Files at or below the spillover threshold live in the `content` BLOB. Above it,
+the bytes go to R2 under `tenant/<id>/<sha256 of the content>` and the row keeps
+only a pointer.
 
-**The threshold is not a guess.** T2.1 measures where DO SQLite actually starts
-rejecting rows, and the constant is set below that with documented margin.
-Write the measurement down — it is the answer to "why that number?".
+**The threshold is not a guess.** T2.1 measured where DO SQLite actually starts
+rejecting rows — 2 199 994 bytes accepted, 2 199 995 rejected with
+`SQLITE_TOOBIG`, deployed — and the constant is **1 MiB (1 048 576 bytes)**,
+set below that with the margin recorded in `docs/DECISIONS.md`. feat-010
+encodes it once, in `src/fs/limits.ts`, next to the measurement it came from.
+
+**The limit is on the whole row record, not on one value** (feat-009's
+correction), so `path`, `parent` and the integers spend the same budget as
+`content`. That is why paths are capped at 1024 UTF-8 bytes: it makes the
+largest row this filesystem can build — 1 MiB of content under a maximum-length
+path — arithmetically guaranteed to fit, and `worstCaseInlineRecordBytes()` is
+checked against the measured ceiling in `test/fs.test.ts`. It was also written
+into a real Durable Object, locally and deployed: that row commits, and its
+serialised payload is ≈ 1 049 635 bytes against a 2 200 000 ceiling.
 
 Three storage locations, and every file is in exactly one at a time:
 
-1. **inline** — SQLite BLOB, the common case
-2. **r2** — object storage, large files
+1. **inline** — SQLite BLOB, the common case (`storage='inline'`)
+2. **r2** — object storage, large files (`storage='r2'`)
 3. **ephemeral** — per-execution scratch inside the isolate, discarded when the
    isolate dies. Never persisted. This is where sandbox intermediate state goes.
+
+Directory rows carry `storage='none'`: a directory has no content, and calling
+that `inline` with a NULL blob would make the column mean two things. The
+invariant is a CHECK constraint rather than a comment, so a row cannot lie about
+where its bytes are.
+
+Spilled content is **content-addressed**, so two paths holding identical bytes
+share one R2 object. Deletes and overwrites therefore collect an object only
+when no surviving row references it. The put happens **before** the row insert:
+a failure between them leaves an orphaned object, which is cheaper than a row
+pointing at an object that does not exist.
+
+The read/write surface (`src/fs/store.ts`) is deliberately small — `write`,
+`read`, `stat`, `stats`, `list`, `remove` — because glob (T2.3), grep (T2.4) and
+the tool surface (T2.5) all sit on it. Neither glob nor grep knows whether a
+file is inline or in R2; that is the point of routing inside the store.
 
 ## Tool surface
 

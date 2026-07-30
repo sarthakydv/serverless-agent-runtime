@@ -3,6 +3,12 @@ import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 import { DurableObject } from "cloudflare:workers";
 import { offersSubprotocol, WS_SUBPROTOCOL } from "./auth";
 import type { Env } from "./env";
+import {
+  FileStore,
+  fsCheck,
+  type FileStat,
+  type FsCheckResult,
+} from "./fs";
 import { runSpike, type SpikeResult } from "./isolate";
 import { resolveModel } from "./model";
 import { R2_SPIKE_PREFIX, roundTrip, type R2RoundTripResult } from "./r2";
@@ -72,6 +78,18 @@ const SYSTEM_PROMPT = [
 export class AgentThread extends DurableObject<Env> {
   readonly tenantId: string;
   private readonly transcript: Transcript;
+
+  /**
+   * The thread's filesystem: this Durable Object's `files` table, spilling to
+   * R2 above the measured threshold.
+   *
+   * It is constructed with `this.tenantId` — the value captured from the DO's
+   * own identity a few lines above — so the R2 key prefix is bound here, at
+   * construction, exactly like every other tenant-scoped thing in this class.
+   * No method takes a tenant, and feat-015's capability stubs will hand the
+   * sandbox this object rather than the raw `R2` binding.
+   */
+  private readonly fs: FileStore;
 
   /**
    * Whether a turn is running right now. **Deliberately the only piece of
@@ -153,6 +171,10 @@ export class AgentThread extends DurableObject<Env> {
     // Runs on every wake, which is cheap and is what makes a cold DO able to
     // serve history without a separate migration step.
     this.transcript = new Transcript(ctx.storage);
+
+    // Same story for `files`, and the same reason it is safe to do on every
+    // wake: `CREATE TABLE IF NOT EXISTS` on an existing table is a no-op.
+    this.fs = new FileStore(ctx.storage, env.R2, this.tenantId);
   }
 
   /** Increment the thread counter and return the new value. */
@@ -190,6 +212,31 @@ export class AgentThread extends DurableObject<Env> {
    */
   r2RoundTrip(): Promise<R2RoundTripResult> {
     return roundTrip(this.env.R2, `${R2_SPIKE_PREFIX}${this.tenantId}`);
+  }
+
+  /**
+   * feat-010's acceptance check: write 1 KB and 5 MB, then report the rows
+   * SQLite actually holds and whether both read back byte-identical.
+   *
+   * It runs inside the DO because that is the only place the `files` table
+   * exists — there is no external database to query it from, so "inspect the
+   * row" has to happen here and travel out as data.
+   */
+  fsCheck(): Promise<FsCheckResult> {
+    return fsCheck(this.fs, this.env.R2);
+  }
+
+  /**
+   * Every row in the `files` table, metadata only.
+   *
+   * Deliberately a *different* route from the one that writes: feat-007 and
+   * feat-008 corroborated their client-side claims by reading the DO's own
+   * tables back through an independent path, and this is that path for the
+   * filesystem. No content is returned — `storage` and `r2_key` are what say
+   * where the bytes went.
+   */
+  files(): FileStat[] {
+    return this.fs.stats();
   }
 
   /**

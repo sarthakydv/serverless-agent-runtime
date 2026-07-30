@@ -2,10 +2,10 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-30 (session 7)
-**Active Feature:** none — feat-009 closed. **M0 + M1 done; M2 started.**
-**Next Feature:** feat-010 (Filesystem with R2 spillover) — both its deps
-(feat-004, feat-009) are done. feat-011 / feat-012 follow it.
+**Last Updated:** 2026-07-30 (session 8)
+**Active Feature:** none — feat-010 closed. **M0 + M1 done; M2 half done.**
+**Next Feature:** feat-011 (custom glob) or feat-012 (custom grep) — both depend
+only on feat-010, which is done. Both sit on `FileStore` in `src/fs/store.ts`.
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -123,6 +123,23 @@
       feat-010's inline `content` caps slightly below 2 199 994. Threshold
       unchanged. See the correction entry at the end of `docs/DECISIONS.md`.
 
+- [x] **feat-010 — filesystem with R2 spillover.** `src/fs/` implements the
+      `files` schema and routes content inline at or below **1 MiB** and to R2
+      above it. **The threshold was not re-chosen** — `src/fs/limits.ts` encodes
+      feat-009's number with its provenance beside it, and the check reports the
+      constant it used. Acceptance, **deployed** and locally: a 1 KB file's row
+      holds the bytes (`typeof(content)` = `blob`, 1024 B, `r2_key` NULL) and a
+      5 MB file's row holds a pointer (`typeof(content)` = `null`,
+      `r2_key = tenant/feat010/6fac87da…`), both read back byte-identical
+      against SHA-256 digests computed **outside** the Worker. 19/19 checks on
+      three deployed runs and two local, all four digests identical everywhere.
+      **The single-BLOB figure is not treated as the inline cap:** paths are
+      capped at 1024 UTF-8 bytes, `worstCaseInlineRecordBytes()` bounds the
+      largest row at 1 050 684 B against the measured 2 200 000 B ceiling (a
+      test asserts it), and that exact worst row — 1 MiB of content under a
+      1024-byte path — was written for real and commits at ≈1 049 635 B of
+      payload. Zero model tokens.
+
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
       with this project is Dynamic Workers (1,000 unique/mo included, then
@@ -132,20 +149,20 @@
 
 ### What's In Progress
 
-- Nothing. feat-009 closed; no feature is `in-progress`.
+- Nothing. feat-010 closed; no feature is `in-progress`.
 
 ### What's Next
 
-1. **feat-010 — Filesystem with R2 spillover.** Both deps are done (feat-004 R2,
-   feat-009 ceiling). Encode `SPILLOVER_THRESHOLD = 1 << 20` (1 MiB = 1 048 576 B)
-   — justified in `docs/DECISIONS.md`'s feat-009 entry — and build `src/fs/`
-   against the `files` schema in `docs/ARCHITECTURE.md`, routing `content`
-   inline when `size <= SPILLOVER_THRESHOLD`, else to R2 under
-   `tenant/<id>/<hash>` with the row holding an `r2_key` pointer. Acceptance: a
-   1 KB file stored `inline` and a 5 MB file stored as `r2` (inspect the row),
-   both read back byte-identical.
-2. **feat-011 (glob) and feat-012 (grep)** follow feat-010 — hand-written, no
-   library, documented syntax. feat-013 wires the tool surface.
+1. **feat-011 (glob) and feat-012 (grep)** — hand-written, no library,
+   documented syntax, one at a time. Both sit on `FileStore`: glob filters
+   `fs.stats()` (every row, ordered by path), grep walks `fs.stats()` and calls
+   `fs.read(path)`. **Neither should learn whether a file is inline or in R2** —
+   `read()` hides that deliberately, and a search that branched on `storage`
+   would put the routing decision in two places. feat-012 does have one honest
+   question to answer and record: whether to search R2-backed files at all, or
+   skip them with a stated reason.
+2. **feat-013 wires the tool surface** and owes an honest tool count in
+   `docs/DECISIONS.md`.
 3. **Verify deployed, not locally.** Unchanged and still the one process trap.
    feat-009 is the latest example: it was taken deployed precisely because
    local SQLite limits are not guaranteed to match production. The 10 s
@@ -237,6 +254,25 @@
 - **No substitute for the Worker Loader.** `eval()` / `new Function()` were not
   used to route around the gate. They would have made the deploy succeed while
   making the architecture claim false, which AGENTS.md rules out explicitly.
+
+## Files Modified — session 8 (feat-010)
+
+- **Added:** `src/fs/limits.ts` (the constants, each with its provenance),
+  `src/fs/paths.ts` (normalisation), `src/fs/store.ts` (`FileStore` — the table,
+  the routing, the R2 interaction), `src/fs/check.ts` (the acceptance exercise,
+  run inside the DO), `src/fs/index.ts`, `test/fs.test.ts` (25 tests),
+  `scripts/fs-check.ts` (the outside-the-Worker driver).
+- **Changed:** `src/agent-thread.ts` (holds a `FileStore`, built with the
+  constructor-bound `tenantId`; `fsCheck()` and `files()` methods),
+  `src/routes.ts` + `src/index.ts` (gated `GET /thread/:id/fs` and
+  `/thread/:id/files`), `src/r2.ts` (doc note: `sha256`/`bytesEqual` are now
+  shared with `src/fs/`), `test/routes.test.ts`, `docs/ARCHITECTURE.md` (the
+  `files` schema now matches what was built — CHECK constraints,
+  `storage='none'` for directories, the `files_r2_key` index — and the
+  filesystem section records the record-budget reasoning),
+  `docs/DECISIONS.md` (feat-010 entry + owed-measurement note),
+  `feature_list.json` (feat-010 `done`, evidence), this file,
+  `session-handoff.md`.
 
 ## Files Modified — session 7 (feat-009)
 
@@ -334,6 +370,13 @@
 - [x] feat-004 — R2 byte-identical round-trip, local + deployed; one digest
       `dc404a61…` agreed four ways (local written/read, deployed written/read,
       independent Bun).
+- [x] feat-010 — filesystem with R2 spillover. 1 KB `inline` (SQLite's own
+      `typeof(content)` = `blob`, 1024 B) and 5 MB `r2` (`typeof(content)` =
+      `null`, `r2_key` a pointer), both byte-identical against digests computed
+      outside the Worker. 19/19 checks on three deployed runs and two local; all
+      four payload digests identical in every environment. The threshold from
+      both sides: exactly 1 MiB inline under a 1024-byte path, 1 MiB + 1 B to R2.
+      Zero model tokens.
 - [x] feat-009 — **deployed** DO SQLite BLOB ceiling: largest accepted
       **2 199 994 B**, **2 199 995 B** rejected with
       `string or blob too big: SQLITE_TOOBIG`; boundary sharp to one byte,

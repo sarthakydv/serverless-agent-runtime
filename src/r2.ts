@@ -19,7 +19,10 @@
  *
  * Not the filesystem. feat-010 builds `src/fs/` on top of this binding; this is
  * only the T0.4 reachability check, the R2 analogue of `runSpike` for the
- * Worker Loader.
+ * Worker Loader. What `src/fs/` does reuse from here is {@link sha256} and
+ * {@link bytesEqual} — the filesystem derives its R2 keys with the first and
+ * its acceptance check compares bytes with the second, and both are already
+ * covered by `test/r2.test.ts`.
  */
 
 /** Object key namespace so the spike does not collide with real fs keys later. */

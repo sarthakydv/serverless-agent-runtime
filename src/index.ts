@@ -95,6 +95,18 @@ export default {
           return json({ thread: route.threadId, r2: await stub.r2RoundTrip() });
         }
 
+        // feat-010's acceptance check, and the rows it produced read back
+        // through a separate route. `fs` writes and inspects; `files` only
+        // reads, so the storage column can be corroborated independently of
+        // the code that chose it.
+        if (route.action === "fs") {
+          return json({ thread: route.threadId, fs: await stub.fsCheck() });
+        }
+
+        if (route.action === "files") {
+          return json({ thread: route.threadId, files: await stub.files() });
+        }
+
         const count =
           route.action === "bump" ? await stub.bump() : await stub.count();
         return json({
@@ -112,6 +124,7 @@ export default {
               "/health",
               "/thread/:id/(bump|count|spike|history)",
               "/thread/:id/r2",
+              "/thread/:id/(fs|files)",
               "/thread/:id/events?since=<seq>",
               "WebSocket /thread/:id/ws",
             ],

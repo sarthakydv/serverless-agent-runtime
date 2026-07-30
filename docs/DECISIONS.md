@@ -24,6 +24,8 @@ Format:
       (`SQLITE_TOOBIG`); threshold set at 1 MiB (1 048 576 B), ~52% headroom.**
       The limit is on the **whole row record** (2 200 000 B), of which 2 199 994
       is the 2-column case — see the correction entry at the end of this file.
+      **Consumed by feat-010:** `SPILLOVER_THRESHOLD = 1 << 20` in
+      `src/fs/limits.ts`, verified on both sides of the boundary, deployed.
 - [ ] Final tool count and the justification for each (T2.5)
 - [ ] Isolate cold start (T4.3)
 - [ ] End-to-end turn latency (T4.3)
@@ -2125,3 +2127,128 @@ one 2-column row already measured there (predicted, not observed); that
 2 200 000 is stable across accounts/colos/time; the exact comparison operator in
 Cloudflare's build (whether the compiled constant is 2 200 000 with a `>` test
 or 2 200 001 with a `>=` test — the observable boundary is the same either way).
+
+## 2026-07-30 — Filesystem with R2 spillover: 1 KB inline, 5 MB an R2 pointer, both byte-identical (feat-010, T2.2)
+
+**Why this entry exists.** feat-009 measured a number; this is the feature that
+spends it. The threshold was **not re-chosen here** — `src/fs/limits.ts` encodes
+`SPILLOVER_THRESHOLD = 1 << 20` (1 048 576 B) with feat-009's provenance in the
+doc comment, and the check below reports the constant it actually used so the
+two entries can be read against each other.
+
+**Ran.** `src/fs/` implements the `files` schema from `docs/ARCHITECTURE.md`,
+routing content inline at or below the threshold and to R2 above it. A gated
+route `GET /thread/:id/fs` runs the acceptance exercise inside the Durable
+Object (the `files` table exists nowhere else), and `GET /thread/:id/files` reads
+the rows back through a SELECT-only path. `scripts/fs-check.ts` drives both from
+outside and — the part that matters — **rebuilds each payload locally and hashes
+it with Bun's own `crypto.subtle`**, so the digests are checked against numbers
+the Worker had no hand in producing.
+
+```
+bunx wrangler deploy                       # version db29dbc2-9dcc-4a49-bed1-8470ef1c9e43
+bun scripts/fs-check.ts https://serverless-agent-runtime.saarthak-yadav.workers.dev feat010
+```
+
+**Got — the rows, deployed** (verbatim from the response; the two boundary files
+are in the full output in `feature_list.json`):
+
+```
+"small": {
+  "path": "/fs-check/small-1kb.bin", "requestedBytes": 1024,
+  "row": { "kind": "file", "size": 1024, "storage": "inline", "r2_key": null,
+           "content": { "sqlType": "ArrayBuffer", "byteLength": 1024,
+                        "sha256": "6a3cc148…c22dbe8",
+                        "hexPrefix": "000102030405060708090a0b0c0d0e0f…" } },
+  "readBack": { "byteLength": 1024, "sha256": "6a3cc148…c22dbe8" },
+  "bytesIdentical": true, "rowContentMatchesWritten": true, "r2Object": null }
+
+"large": {
+  "path": "/fs-check/large-5mb.bin", "requestedBytes": 5242880,
+  "row": { "kind": "file", "size": 5242880, "storage": "r2",
+           "r2_key": "tenant/feat010/6fac87da…e1027ec",
+           "content": { "sqlType": "null", "byteLength": null, "sha256": null } },
+  "readBack": { "byteLength": 5242880, "sha256": "6fac87da…e1027ec" },
+  "bytesIdentical": true,
+  "r2Object": { "found": true, "size": 5242880 } }
+```
+
+19/19 checks passed on three deployed runs: `feat010`, a fresh `feat010-verify`,
+and `feat010` a second time. Every digest agrees with the independently computed
+one, and local `wrangler dev` produced the identical digests
+(`6a3cc148…` / `6fac87da…` / `9a058339…` / `c422bdfb…`) on two threads.
+
+**Got — the row read by SQLite itself**, through wrangler's Local Explorer API,
+which is not this project's code at all:
+
+```
+POST /cdn-cgi/explorer/api/workers/durable_objects/namespaces/
+       serverless-agent-runtime-AgentThread/query
+SELECT substr(path,1,28), length(path), kind, size, storage,
+       typeof(content), length(content), hex(substr(content,1,8)),
+       typeof(r2_key), <payload accounting> FROM files ORDER BY path
+
+path_head                    | path_len | kind | size    | storage | typeof(content) | length(content) | first8_hex       | typeof(r2_key) | payload+16
+/fs-check                    |        9 | dir  |       0 | none    | null            | NULL            |                  | null           |         33
+/fs-check/aaaaaaaaaaaaaaaaaa |     1024 | file | 1048576 | inline  | blob            | 1048576         | 0001020304050607 | null           |    1049635
+/fs-check/large-5mb.bin      |       23 | file | 5242880 | r2      | null            | NULL            |                  | text           |        140
+/fs-check/over-by-one.bin    |       25 | file | 1048577 | r2      | null            | NULL            |                  | text           |        142
+/fs-check/small-1kb.bin      |       23 | file |    1024 | inline  | blob            | 1024            | 0001020304050607 | null           |       1082
+```
+
+`typeof(content)` is SQLite's own answer, so `blob` on the 1 KB row and `null` on
+the 5 MB row is the engine reporting which path the write took, not this code
+asserting it. (This inspection is **local**: the equivalent query against the
+deployed object would need the account-level API, and the deployed row inspection
+above goes through our own SELECT.)
+
+**Got — the threshold pinned from both sides, on the real engine.** The check
+also writes exactly 1 048 576 B and exactly 1 048 577 B:
+
+```
+exactly 1 MiB, under a 1024-byte path -> storage inline, content blob 1048576 B
+one byte more                         -> storage r2, content NULL, key c422bdfb…
+```
+
+**Concluded.**
+
+1. **The routing rule is `size <= SPILLOVER_THRESHOLD` → inline, else R2**, and
+   both sides of that comparison are observed rather than reasoned about.
+2. **The single-BLOB figure is not the inline cap, and the code does not treat
+   it as one.** feat-009's correction established a 2 200 000 B *whole-record*
+   ceiling shared with every sibling column. So paths are capped at 1024 UTF-8
+   bytes and `worstCaseInlineRecordBytes()` bounds the largest row this store can
+   build at **1 050 684 B** — checked against 2 200 000 in `test/fs.test.ts`,
+   leaving **1 149 316 B** unspent. That row was then actually written: the
+   at-threshold file sits under a 1024-byte path, and SQLite reports its
+   serialised payload at **≈ 1 049 635 B**. Metadata costs ~1 059 B beyond the
+   content on that row — immaterial at 1 MiB, and exactly the term that would
+   have been missed by treating 2 199 994 as the inline budget.
+3. **Content-addressed spillover.** The R2 key is
+   `tenant/<tenantId>/<sha256(content)>`, with `tenantId` bound at DO
+   construction. Identical content under two paths shares one object, so an
+   object is collected only when no surviving row references it; the deployed
+   runs show the same payload under `tenant/feat010/…` and
+   `tenant/feat010-verify/…` — different keys, because the prefix is the tenant.
+4. **The put precedes the row insert.** A failure between them leaves an orphan
+   in the bucket rather than a row pointing at nothing.
+
+**Gate, deployed:** `/fs` and `/files` both 401 with no secret and 401 with a
+wrong one, 200 with the right one; `/health` 200 ungated.
+
+**Deploy propagation:** `/files` returned 200 at the first 10 s probe and 12/12
+on a follow-up burst, so the acceptance runs were taken against the new version.
+Faster than the ~45 s seen in feat-007/008 — recorded, not explained.
+
+**Cost:** zero model tokens. Nothing in feat-010 reaches the provider.
+
+**What this does NOT establish:** nothing about glob or grep (feat-011,
+feat-012) — this is the interface they sit on, not a search implementation; no
+concurrency (all writes sequential, one thread at a time, and two writers racing
+one path is untested); no timing (the deployed check took 3.0–4.2 s wall clock
+for ~7 MB of writes plus read-back, which is one sample of a route that does four
+files of work and is not a benchmark); no multipart or ranged R2 reads (a 5 MB
+`get` is a single `arrayBuffer()`, and a file large enough to need streaming
+would need a different read path); no eviction interaction (the DO was warm
+throughout); and the deployed row inspection is our own SELECT — the
+engine-level `typeof(content)` cross-check was taken locally.

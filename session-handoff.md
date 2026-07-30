@@ -5,18 +5,19 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0 and M1 are complete, and M2 has its first number.**
+- **Current status:** **M0 and M1 are complete, and M2 is half done.**
   The agent loop runs inside the DO (feat-005), the conversation persists in its
   SQLite and survives a restart (feat-006), tokens stream over a WebSocket into
   a bare HTML client against the deployed Worker (feat-007), and the stream
   survives both a dropped connection and a real eviction (feat-008). R2
-  round-trips byte-identical locally and deployed (feat-004), and the DO SQLite
-  BLOB ceiling has been measured deployed (feat-009). **Next is feat-010 — the
-  filesystem** — and it consumes feat-009's number: a **1 MiB spillover
-  threshold**.
+  round-trips byte-identical locally and deployed (feat-004), the DO SQLite BLOB
+  ceiling has been measured deployed (feat-009), and **the filesystem is built
+  on that number** (feat-010): 1 KB inline, 5 MB an R2 pointer, both
+  byte-identical, deployed. **Next is feat-011 (glob) or feat-012 (grep)** —
+  hand-written, no library, one at a time.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
-  version `a410f505-15ab-4444-9f09-4e05e6dd4d6b`. Every route except `/health`
+  version `db29dbc2-9dcc-4a49-bed1-8470ef1c9e43`. Every route except `/health`
   needs `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on
   the `/ws` upgrade only, the same secret as an offered subprotocol
   `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
@@ -45,6 +46,92 @@
 | feat-007 WebSocket streaming | **done** | 85 tokens rendered one at a time in a bare HTML client, deployed |
 | feat-008 Hibernation + resume | **done** | resume byte-for-byte across a killed socket; eviction proved separately at ~10 s idle |
 | feat-009 SQLite row ceiling `[MEASUREMENT]` | **done** | 2 199 994 B ok / 2 199 995 B `SQLITE_TOOBIG`; threshold **1 MiB** |
+| feat-010 Filesystem with R2 spillover | **done** | 1 KB inline, 5 MB an R2 pointer, both byte-identical; deployed, 19/19 |
+
+## feat-010 — the filesystem, and what it does with feat-009's number
+
+`src/fs/` is the `files` table inside the Durable Object, with content above the
+threshold spilled to R2. **The threshold was not re-chosen**: `src/fs/limits.ts`
+holds `SPILLOVER_THRESHOLD = 1 << 20` with feat-009's provenance in the doc
+comment, and the acceptance check reports the constant it actually used
+(`"threshold": 1048576`) so the two features can be read against each other.
+Routing rule: `size <= SPILLOVER_THRESHOLD` → inline, else R2.
+
+### The read/write API — keep it small, three features sit on it
+
+```
+write(path, bytes) → FileStat      read(path) → Uint8Array | null
+stat(path)                          stats()      // every row, ordered by path
+list(parent)                        remove(path) // recursive for directories
+rawRow(path)                        // inspection only, not for feat-011/012/013
+```
+
+feat-011's glob filters `stats()`. feat-012's grep walks `stats()` and calls
+`read()`. **Neither should learn whether a file is inline or in R2** — `read()`
+hides that on purpose, and a search that branched on `storage` would put the
+routing decision in two places. If glob or grep needs something this API does not
+have, add it here rather than reaching past it into SQL.
+
+### What the acceptance actually showed, and how
+
+`GET /thread/:id/fs` runs the check inside the DO (the table exists nowhere
+else); `GET /thread/:id/files` reads the rows back through a **SELECT-only**
+path. `scripts/fs-check.ts` drives both and rebuilds every payload locally,
+hashing it with Bun's `crypto.subtle` — so the digests are checked against
+numbers the Worker had no hand in producing.
+
+- 1 KB → `storage='inline'`, `r2_key` NULL, `content` a 1024-byte blob whose
+  SHA-256 equals the independently computed one.
+- 5 MB → `storage='r2'`, `content` NULL, `r2_key =
+  tenant/feat010/6fac87da…e1027ec`, and R2's own `head()` reports 5 242 880 B.
+- 19/19 checks on three deployed runs (`feat010`, fresh `feat010-verify`,
+  `feat010` again) and two local. All four digests identical everywhere.
+- SQLite's own `typeof(content)` — read through wrangler's Local Explorer API,
+  which is not this project's code — says `blob` on the inline rows and `null`
+  on the spilled ones. That is the engine reporting which path each write took.
+
+### The trap the dispatch named, and how it is handled
+
+feat-009's 2 199 994 B is the largest **single BLOB on a 2-column row**, and the
+real limit is a **2 200 000 B whole record** shared with every sibling column. A
+`files` row also carries `path`, `parent`, `kind`, `size`, `mtime`, `storage`
+and `r2_key`. So:
+
+- paths are capped at **1024 UTF-8 bytes** — a budget limit, not a taste limit;
+- `worstCaseInlineRecordBytes()` bounds the largest row this store can build at
+  **1 050 684 B**, and `test/fs.test.ts` asserts that against 2 200 000;
+- that exact worst row was then written for real, locally and deployed: 1 MiB of
+  content under a 1024-byte path. It commits, at ≈**1 049 635 B** of serialised
+  payload. Metadata costs ~1 059 B beyond the content on that row.
+
+**Do not "simplify" the path cap away.** It is what turns the threshold from
+probably-fine into arithmetic.
+
+### Four design points not to unpick
+
+1. **Content-addressed spillover** — `tenant/<id>/<sha256(content)>`. Two paths
+   with identical bytes share one object, so an object is collected only when no
+   surviving row references it. An unconditional delete on overwrite would break
+   the other path; there is a test for exactly that.
+2. **The R2 put precedes the row insert.** A failure between them leaves an
+   orphan in the bucket, which is cheaper than a row pointing at nothing.
+3. **The invariant is a CHECK constraint, not a comment.** `content IS NOT NULL`
+   iff `storage='inline'`; `r2_key IS NOT NULL` iff `storage='r2'`; directories
+   are `storage='none'`. Without it, "inspect the row" would rest on this code's
+   own discipline. Two lying rows are rejected by the engine in the tests.
+4. **Subtree deletes use a half-open key range, not `LIKE`/`GLOB`.** A path may
+   legally contain `%`, `_`, `*` or `[`. Tested with a directory named `/a%_[`.
+
+### What feat-010 does NOT establish
+
+Nothing about glob or grep. No concurrency (writes are sequential; two writers
+racing one path is untested). No timing claim (3.0–4.2 s deployed covers four
+files and ~7 MB written and read back — not a benchmark). No multipart or ranged
+R2 reads; a 5 MB `get` is a single `arrayBuffer()`, and a file large enough to
+need streaming would need a different read path. No eviction interaction. The
+deployed row inspection goes through our own SELECT — the engine-level
+`typeof(content)` cross-check was taken locally. Feature spend: **zero model
+tokens.**
 
 ## feat-009 — the DO SQLite BLOB ceiling (the number feat-010 consumes)
 
@@ -698,19 +785,28 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 5. Nothing to check on billing — Workers Paid is in place and M0 is closed.
 6. Nothing outstanding from feat-008 except the **demo recording**, which is
    human-only work and belongs to feat-021. Do not re-run the acceptance to
-   "confirm" it; re-run it only if you change the resume path.
+   "confirm" it; re-run it only if you change the resume path. Same for
+   feat-010: `bun scripts/fs-check.ts <origin> <thread>` is there for when you
+   change `src/fs/`, not as a ritual.
 
 ## Recommended Next Step
 
-**feat-010 — Filesystem with R2 spillover.** Both its dependencies are done
-(feat-004 R2, feat-009 ceiling). The threshold it consumes is **1 MiB
-(1 048 576 B)**, justified in `docs/DECISIONS.md`'s feat-009 entry — encode it as
-`SPILLOVER_THRESHOLD = 1 << 20` and build `src/fs/` against the `files` schema in
-`docs/ARCHITECTURE.md`: route `content` inline when `size <= SPILLOVER_THRESHOLD`,
-else put the bytes to R2 under `tenant/<id>/<hash>` and store an `r2_key`
-pointer. Acceptance: a 1 KB file stored `inline` and a 5 MB file stored as `r2`
-(inspect the row), both read back byte-identical. Then feat-011 (glob) and
-feat-012 (grep), both hand-written, no library.
+**feat-011 (custom glob)** or **feat-012 (custom grep)** — one at a time, both
+depend only on feat-010 and nothing else. Both are hand-written on purpose (see
+AGENTS.md: they exist because there is no filesystem to shell out to) and both
+sit on `FileStore` in `src/fs/store.ts`: glob filters `fs.stats()`, grep walks
+`fs.stats()` and calls `fs.read(path)`. Do not reach past that API into SQL, and
+do not branch on `storage` — `read()` hides inline-vs-R2 deliberately.
+
+Each owes a documented decision, not just tests:
+
+- **feat-011:** which glob syntax is supported (`*`, `**`, `?`, `{a,b}`,
+  character classes) and which is deliberately not. Tests must include `**`
+  crossing directory boundaries and a non-matching case.
+- **feat-012:** regex or literal, case sensitivity, result cap, and **whether
+  R2-backed files are searched** — either a match inside a spilled file, or an
+  explicit written reason large files are skipped. Note that a 5 MB spilled file
+  costs an R2 `get` per grep, which is the real question behind that choice.
 
 **Two traps still carried forward:**
 
