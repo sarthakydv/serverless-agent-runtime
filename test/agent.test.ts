@@ -71,15 +71,41 @@ describe("encodeFrame", () => {
   test("a connection frame carries no seq", () => {
     // `seq` is the resume cursor and belongs only to rows in the `events`
     // table. A socket frame reports where the log ends; it never mints a
-    // number of its own, or feat-008 would be replaying against two sequences.
+    // number of its own, or the replay would be running against two sequences.
+    const instance = { id: "i-1", boots: 3, ageMs: 12, sockets: 1 };
     const frame = JSON.parse(
-      encodeFrame({ type: "attached", thread: "alpha", lastEventSeq: 17 }),
+      encodeFrame({
+        type: "attached",
+        thread: "alpha",
+        lastEventSeq: 17,
+        instance,
+      }),
     );
     expect(frame).toEqual({
       type: "attached",
       thread: "alpha",
       lastEventSeq: 17,
+      instance,
     });
     expect(frame).not.toHaveProperty("seq");
+  });
+
+  test("a `resumed` frame carries no seq either — it describes the replay", () => {
+    const frame = JSON.parse(
+      encodeFrame({
+        type: "resumed",
+        thread: "alpha",
+        from: 12,
+        replaying: 5,
+        lastEventSeq: 17,
+        turnInFlight: true,
+        instance: { id: "i-1", boots: 3, ageMs: 12, sockets: 1 },
+      }),
+    );
+    expect(frame).not.toHaveProperty("seq");
+    expect(frame.replaying).toBe(5);
+    // The five events that follow carry seq 13..17, all of them out of the
+    // events table's own primary key.
+    expect(frame.lastEventSeq - frame.from).toBe(frame.replaying);
   });
 });

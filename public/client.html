@@ -1,8 +1,8 @@
 <!doctype html>
 <meta charset="utf-8" />
-<title>serverless-agent-runtime — token stream</title>
+<title>serverless-agent-runtime — resumable token stream</title>
 <!--
-  The bare HTML client from feat-007's acceptance check.
+  The bare HTML client. feat-007 streamed into it; feat-008 made it resumable.
 
   Bare on purpose: one file, no build step, no framework, no dependency. Open it
   from the filesystem — `open public/client.html` — and it talks to the deployed
@@ -19,6 +19,30 @@
   `new WebSocket(url, protocols)` is the only handle page JavaScript has on the
   upgrade request's headers — there is no `headers` option. See src/auth.ts for
   why that and not `?secret=`.
+
+  ## What survives a closed tab, and what deliberately does not
+
+  `localStorage` keeps two things per thread: the highest `seq` this page has
+  rendered, and the text it rendered. Reopening restores the pane and sends
+  `{type:"resume", lastSeq}`, so the server replays only what was missed and the
+  pane ends up holding the whole answer exactly once.
+
+  **The secret is never stored.** It lives in the input and in memory, and
+  reopening the tab means typing it again. It is a long-lived shared secret that
+  has already been rotated once for being written somewhere readable; putting it
+  on disk in every viewer's browser profile to save one paste is not a trade
+  worth making.
+
+  ## The claim this page can and cannot support
+
+  Reconnecting mid-stream and getting the missing tokens is **resume**. It is not
+  hibernation: while a turn is streaming, the DO is pinned in memory by the
+  turn's own awaited promise, so there is nothing to wake. The `instance` line
+  below reports the id the server minted in memory and the `boots` counter it
+  increments only in its constructor — if those are unchanged across a
+  disconnect, nothing was evicted, and the page says so rather than implying
+  otherwise. Eviction is visible in the gap *between* turns; leave the socket
+  open and idle and watch `instance` change.
 -->
 <style>
   :root {
@@ -113,7 +137,7 @@
 
 <h1>
   serverless-agent-runtime
-  <small>— feat-007 · tokens over a WebSocket, straight from the Durable Object</small>
+  <small>— feat-008 · a token stream that survives losing its connection</small>
 </h1>
 
 <fieldset>
@@ -121,9 +145,9 @@
   <label for="base">worker</label>
   <input id="base" value="wss://serverless-agent-runtime.saarthak-yadav.workers.dev" />
   <label for="thread">thread</label>
-  <input id="thread" value="feat007-browser" />
+  <input id="thread" value="feat008-browser" />
   <label for="secret">secret</label>
-  <input id="secret" type="password" placeholder="AGENT_SHARED_SECRET" />
+  <input id="secret" type="password" placeholder="AGENT_SHARED_SECRET — held in memory, never stored" />
   <label for="model">model</label>
   <select id="model">
     <option value="">(default — glm-4.7)</option>
@@ -135,20 +159,32 @@
   <span class="row">
     <button id="connect">connect</button>
     <button id="disconnect" disabled>disconnect</button>
+    <button id="forget" title="drop the saved cursor and text for this thread">forget cursor</button>
     <span id="status">idle</span>
   </span>
 </fieldset>
 
 <fieldset>
+  <legend>resume state — the cursor is what makes this resumable</legend>
+  <label>cursor</label>
+  <span id="cursor">nothing seen yet</span>
+  <label title="Minted in the DO's memory; the boots counter is a row it increments only in its constructor. Same id across a disconnect = the object was never evicted.">instance</label>
+  <span id="instance">—</span>
+</fieldset>
+
+<fieldset>
   <legend>prompt</legend>
   <label for="prompt">text</label>
-  <textarea id="prompt" rows="2">Use the echo tool to echo exactly: ws-token-stream. Then, in one paragraph of at least 120 words, explain what a Durable Object is and why its SQLite database makes a WebSocket stream resumable.</textarea>
+  <textarea id="prompt" rows="3">Use the echo tool to echo exactly: ws-resume-demo. Then, in at least 700 words and with no lists or headings, explain how a Durable Object with a SQLite database can make a token stream resumable across a dropped connection, covering sequence numbers, persist-before-emit ordering, replay, and what hibernation changes about all of it.</textarea>
   <span></span>
-  <span class="row"><button id="send" disabled>send</button></span>
+  <span class="row">
+    <button id="send" disabled>send</button>
+    <button id="kill" disabled title="drop the socket with no close frame — what an abruptly closed tab does">kill socket</button>
+  </span>
 </fieldset>
 
 <section>
-  <h2>answer — appended one delta at a time, never rewritten</h2>
+  <h2>answer — appended one delta at a time, never rewritten, restored across a reload</h2>
   <div id="answer"></div>
   <div id="summary">no turn yet</div>
 </section>
@@ -171,6 +207,7 @@
     prompt: $("prompt"), status: $("status"), answer: $("answer"),
     summary: $("summary"), log: $("log"), evidence: $("evidence"),
     connect: $("connect"), disconnect: $("disconnect"), send: $("send"),
+    kill: $("kill"), forget: $("forget"), cursor: $("cursor"), instance: $("instance"),
   };
 
   // The subprotocol values the server understands. Kept in step with
@@ -185,6 +222,58 @@
 
   let ws = null;
   let turn = null;
+
+  // ---- the resume cursor ---------------------------------------------------
+  //
+  // Two fields, per thread, in localStorage: the highest `seq` this page has
+  // rendered, and the text it rendered. The cursor alone would resume correctly
+  // but reopen to an empty pane holding only the tail, which is not what "the
+  // full response is present" means. The text is the page's half of the
+  // byte-for-byte comparison.
+  //
+  // The secret is deliberately not here. See the comment at the top.
+
+  const key = () =>
+    `sar:v1:${els.base.value.trim()}|${els.thread.value.trim()}`;
+
+  let state = { lastSeq: 0, text: "" };
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(key());
+      state = raw ? JSON.parse(raw) : { lastSeq: 0, text: "" };
+    } catch {
+      state = { lastSeq: 0, text: "" };
+    }
+    if (typeof state.lastSeq !== "number") state.lastSeq = 0;
+    if (typeof state.text !== "string") state.text = "";
+    els.answer.textContent = state.text;
+    showCursor();
+  }
+
+  function saveState() {
+    try {
+      localStorage.setItem(key(), JSON.stringify(state));
+    } catch {
+      // Private mode, or the quota. The stream still works; only the reopen
+      // path degrades, and saying so beats failing silently.
+      line("--- localStorage is unavailable; a reopened tab will not resume");
+    }
+  }
+
+  function showCursor() {
+    els.cursor.textContent =
+      state.lastSeq === 0
+        ? `nothing seen yet — will resume from 0 (replays the thread)`
+        : `lastSeq ${state.lastSeq}, ${state.text.length} chars restored`;
+  }
+
+  function showInstance(instance, note = "") {
+    if (!instance) return;
+    els.instance.textContent =
+      `id ${instance.id}  boots ${instance.boots}  age ${instance.ageMs}ms  ` +
+      `sockets ${instance.sockets}${note}`;
+  }
 
   function status(text, cls = "") {
     els.status.textContent = text;
@@ -216,6 +305,12 @@
     status("connecting…");
     line(`--- connecting to ${url}`);
 
+    // Offsets are measured from the connect, so a reopened tab's replay shows
+    // up as "everything in the first few milliseconds" and the live tail after
+    // it shows up spread out — which is the difference between a replay and a
+    // stream, visible without being told.
+    turn = { t0: performance.now(), deltas: 0, arrivals: new Set(), first: null, last: null };
+
     // Two subprotocols: the plain label the server selects and echoes, and the
     // one carrying the credential. The server never selects the second, so the
     // 101 response does not mirror the secret back.
@@ -227,6 +322,7 @@
       els.connect.disabled = true;
       els.disconnect.disabled = false;
       els.send.disabled = false;
+      els.kill.disabled = false;
     });
 
     ws.addEventListener("message", (e) => onFrame(e.data));
@@ -237,6 +333,7 @@
       els.connect.disabled = false;
       els.disconnect.disabled = true;
       els.send.disabled = true;
+      els.kill.disabled = true;
       els.answer.classList.remove("streaming");
       ws = null;
     });
@@ -257,10 +354,15 @@
   function send() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
+    // A new turn starts a new answer, and therefore a new saved text. The
+    // cursor is NOT reset: it is the thread's position, not the turn's, and
+    // resetting it would replay events this page has already rendered.
+    state.text = "";
     els.answer.textContent = "";
     els.answer.classList.add("streaming");
     els.log.textContent = "";
     els.evidence.value = "";
+    saveState();
 
     turn = { t0: performance.now(), deltas: 0, arrivals: new Set(), first: null, last: null };
 
@@ -285,10 +387,21 @@
 
     const seq = event.seq === undefined ? "  -" : String(event.seq).padStart(3);
 
+    // Every numbered frame advances the cursor, replayed and live alike —
+    // which is the point of `seq` being the events table's own primary key
+    // rather than something minted per connection. The page cannot tell a
+    // replayed event from a live one, and does not need to.
+    if (typeof event.seq === "number") {
+      state.lastSeq = event.seq;
+    }
+
     if (event.type === "text") {
       // The only place the answer is written, and it only ever appends. There
       // is no timer and no buffer: one delta on the wire is one paint.
       els.answer.append(event.delta);
+      state.text += event.delta;
+      saveState();
+      turn = turn ?? { t0: performance.now(), deltas: 0, arrivals: new Set(), first: null, last: null };
       turn.deltas++;
       turn.arrivals.add(ms);
       if (turn.first === null) turn.first = ms;
@@ -298,28 +411,71 @@
       els.summary.textContent =
         `streaming — ${turn.deltas} deltas, ${turn.arrivals.size} distinct arrival ms, ` +
         `${els.answer.textContent.length} chars rendered`;
+      showCursor();
       return;
     }
 
     line(`+${ms}ms  seq ${seq}  ${event.type.padEnd(9)} ${summarize(event)}`);
     evidence(`${ms}\t${event.seq ?? "-"}\t${event.type}\t-\t${els.answer.textContent.length}`);
 
+    if (event.type === "attached") {
+      showInstance(event.instance, " — on attach");
+      // The cursor this page already holds wins. `lastEventSeq` is only the
+      // fallback for a page that has never seen this thread: resuming from 0
+      // on a long thread would replay every turn it ever had.
+      const from = state.lastSeq > 0 ? state.lastSeq : event.lastEventSeq;
+      if (state.lastSeq === 0) state.lastSeq = event.lastEventSeq;
+      ws.send(JSON.stringify({ type: "resume", lastSeq: from }));
+      line(`--- sent {"type":"resume","lastSeq":${from}}`);
+      showCursor();
+      return;
+    }
+
+    if (event.type === "resumed") {
+      const before = els.instance.textContent;
+      showInstance(event.instance, " — on resume");
+      const same = before.startsWith(`id ${event.instance.id}`);
+      line(
+        `--- resumed: ${event.replaying} event(s) to replay, then live. ` +
+        `turnInFlight=${event.turnInFlight}. ` +
+        (before === "—"
+          ? "first sighting of this instance."
+          : same
+            ? "SAME instance as before — nothing was evicted."
+            : "DIFFERENT instance — this object was constructed after the last one went away."),
+      );
+      if (event.replaying > 0) els.answer.classList.add("streaming");
+      if (!event.turnInFlight && event.replaying === 0) {
+        els.summary.textContent = "resumed; no turn running.";
+      }
+      return;
+    }
+
     if (event.type === "done") {
+      saveState();
+      showCursor();
       els.answer.classList.remove("streaming");
-      const span = turn.first === null ? 0 : turn.last - turn.first;
+      const t = turn ?? { deltas: 0, arrivals: new Set(), first: null, last: null };
+      const span = t.first === null ? 0 : t.last - t.first;
       const u = event.usage ?? {};
+      // `done.text` is the assistant message the DO stored, reassembled from
+      // pi's own message state rather than from the deltas — so this comparison
+      // is the page's rendered text against the row in the `messages` table,
+      // not against a copy of itself.
+      const identical = els.answer.textContent === (event.text ?? "");
       els.summary.textContent =
-        `done — ${turn.deltas} text deltas in ${turn.arrivals.size} distinct arrival ` +
-        `milliseconds, first delta +${turn.first}ms, last +${turn.last}ms, span ${span}ms.\n` +
-        `rendered ${els.answer.textContent.length} chars; done.text is ` +
-        `${(event.text ?? "").length} chars; identical: ` +
-        `${els.answer.textContent === (event.text ?? "")}\n` +
+        `done — ${t.deltas} text deltas on THIS connection, in ${t.arrivals.size} ` +
+        `distinct arrival milliseconds, first delta +${t.first}ms, last +${t.last}ms, ` +
+        `span ${span}ms.\n` +
+        `pane holds ${els.answer.textContent.length} chars; done.text (the stored ` +
+        `assistant message) is ${(event.text ?? "").length} chars; ` +
+        `BYTE-FOR-BYTE IDENTICAL: ${identical}\n` +
         `usage: ${u.totalTokens ?? "?"} tokens over ${u.requests ?? "?"} provider requests`;
       evidence(
-        `# deltas=${turn.deltas} distinctArrivalMs=${turn.arrivals.size} ` +
-        `first=${turn.first} last=${turn.last} span=${span} ` +
+        `# deltasThisConnection=${t.deltas} distinctArrivalMs=${t.arrivals.size} ` +
+        `first=${t.first} last=${t.last} span=${span} ` +
         `rendered=${els.answer.textContent.length} doneTextLen=${(event.text ?? "").length} ` +
-        `identical=${els.answer.textContent === (event.text ?? "")}`,
+        `identical=${identical} lastSeq=${state.lastSeq}`,
       );
     }
   }
@@ -327,7 +483,9 @@
   function summarize(event) {
     switch (event.type) {
       case "attached":
-        return `thread=${event.thread} lastEventSeq=${event.lastEventSeq}`;
+        return `thread=${event.thread} lastEventSeq=${event.lastEventSeq} instance=${event.instance?.id} boots=${event.instance?.boots}`;
+      case "resumed":
+        return `from=${event.from} replaying=${event.replaying} turnInFlight=${event.turnInFlight} instance=${event.instance?.id} boots=${event.instance?.boots}`;
       case "rejected":
         return event.message;
       case "start":
@@ -350,7 +508,33 @@
   els.connect.addEventListener("click", connect);
   els.disconnect.addEventListener("click", () => ws && ws.close(1000, "user"));
   els.send.addEventListener("click", send);
+
+  // The browser will not let page script drop a TCP connection without a close
+  // handshake, so this is `close()` with a code the server has no reason to
+  // treat specially. It is a convenience for demonstrating resume without
+  // closing the tab — the honest version of the test is still to close the tab,
+  // and both send the identical `resume` frame on the way back.
+  els.kill.addEventListener("click", () => {
+    if (!ws) return;
+    line("--- killing the socket mid-stream. The turn keeps running in the DO.");
+    ws.close(4000, "killed by the demo");
+  });
+
+  els.forget.addEventListener("click", () => {
+    localStorage.removeItem(key());
+    state = { lastSeq: 0, text: "" };
+    els.answer.textContent = "";
+    els.instance.textContent = "—";
+    showCursor();
+    line("--- cursor and saved text dropped for this thread");
+  });
+
   els.prompt.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") send();
   });
+
+  // Changing the target changes which saved cursor applies.
+  els.base.addEventListener("change", loadState);
+  els.thread.addEventListener("change", loadState);
+  loadState();
 </script>

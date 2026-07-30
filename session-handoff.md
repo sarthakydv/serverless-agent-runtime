@@ -5,15 +5,16 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0 is complete** and **M1 is three-quarters done.** The
-  agent loop runs inside the DO (feat-005), the conversation persists in the DO's
-  SQLite and survives a restart (feat-006), and tokens now stream over a
-  WebSocket and render incrementally in a bare HTML client against the deployed
-  Worker (feat-007). **Next is feat-008** — hibernation and resume, the demo
-  shot, and the last piece of M1.
+- **Current status:** **M0 and M1 are both complete.** The agent loop runs
+  inside the DO (feat-005), the conversation persists in its SQLite and survives
+  a restart (feat-006), tokens stream over a WebSocket into a bare HTML client
+  against the deployed Worker (feat-007), and the stream now survives both a
+  dropped connection and a real eviction (feat-008). **Next is M2, starting with
+  feat-009** — the SQLite row ceiling, a `[MEASUREMENT]` that becomes a resume
+  claim. feat-004 (R2) is equally available.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
-  version `4c4f3d70-e077-411a-9a73-b59458bc1de0`. Every route except `/health`
+  version `a410f505-15ab-4444-9f09-4e05e6dd4d6b`. Every route except `/health`
   needs `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on
   the `/ws` upgrade only, the same secret as an offered subprotocol
   `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
@@ -40,8 +41,156 @@
 | feat-005 Agent loop in the DO | **done** | streamed turn + tool round-trip, proved locally and deployed |
 | feat-006 Transcript + event schema | **done** | history survives a `wrangler dev` restart; turn 2 carries context |
 | feat-007 WebSocket streaming | **done** | 85 tokens rendered one at a time in a bare HTML client, deployed |
-| feat-008 Hibernation + resume | not-started | **next** — the demo shot |
-| feat-009 SQLite row ceiling | not-started | **now possible** — account is paid |
+| feat-008 Hibernation + resume | **done** | resume byte-for-byte across a killed socket; eviction proved separately at ~10 s idle |
+| feat-009 SQLite row ceiling | not-started | **next** — `[MEASUREMENT]`, take it deployed |
+
+## feat-008 — what was built, and the two claims kept apart
+
+`{type:"resume", lastSeq}` is a real frame now (feat-007 rejected it by name),
+the DO replays `WHERE seq > lastSeq` and then goes live, and **the Durable
+Object provably hibernates.** Those last two are different claims and the
+feature reports them as two.
+
+### The distinction the whole feature turns on — do not lose it
+
+**Closing a tab is not the same event as the DO being evicted.** While a turn is
+streaming it is an awaited promise inside `webSocketMessage`, and that promise
+pins the instance in memory for the turn's whole duration. A client that
+disconnects mid-stream and reconnects is reconnecting to an object that never
+went anywhere. Demonstrating that and calling it "surviving hibernation" would
+be false, and it is the single most likely way this feature could have produced
+a false claim by accident.
+
+So every socket frame now carries `instance`, and the evidence comes out of the
+runtime rather than out of an assertion:
+
+| field | source | what it proves |
+|---|---|---|
+| `id` | `crypto.randomUUID()`, in instance memory only | unchanged ⇒ **nothing was evicted** |
+| `boots` | a `meta` row incremented **only in the constructor** | rises ⇒ the class was instantiated again |
+| `ageMs` | `Date.now() - constructedAt` | small on an old thread ⇒ the object is new |
+| `sockets` | `ctx.getWebSockets().length` | ≥1 on a new instance ⇒ the *connection* outlived the *instance* |
+
+`boots` is durable so a successor can report it; `id` is not, so a successor
+cannot fake it. **Reading any of it over HTTP is self-defeating** — the request
+constructs the object it is asking about. Every eviction number came from a
+frame on a socket that was already open.
+
+### ✅ Arm A — the spec's acceptance check (this is the demo shot)
+
+Socket killed mid-stream after 20 deltas **with no WebSocket close frame**, 3 s
+with nobody attached, then `{"type":"resume","lastSeq":23}` on a new connection:
+
+```
+  A instance   id=1311a7e6-… boots=1 ageMs=303   sockets=1
+  >>> KILLING THE SOCKET after 20 deltas, at seq 23. No close frame.
+  B attached   lastEventSeq=92     <- the turn advanced 69 events with NO client
+  B instance   id=1311a7e6-… boots=1 ageMs=47625 sockets=1
+  B resumed    from=23 replaying=71 turnInFlight=true
+
+  delivered seqs     798 total, strictly increasing: true
+  DUPLICATED seqs    none
+  MISSING seqs       none (expected 1..798)
+  client reassembled 7884 chars (A 135 + B 7749)
+  BYTE-FOR-BYTE      client === stored messages row: true
+  server-side        798 rows since seq 0, gapless: true
+```
+
+The reassembly is a **naive concatenation in arrival order**, deliberately not
+deduplicated by `seq` — deduplicating in the checker would hide the exact defect
+the check exists to find.
+
+**And this arm evicted nothing.** Same `instance.id` on both connections,
+`boots` still 1. It demonstrates **resume across a dropped connection** and
+makes **no hibernation claim**; the harness prints that conclusion itself.
+
+### ✅ Arm B — eviction, on a socket that never reconnects
+
+```
+  C instance  id=24dd046a-… boots=2 ageMs=193 sockets=1
+  10s idle -> id=0d2834a3-… boots=3 ageMs=0   sockets=1   WOKEN
+  turn on the woken instance, SAME SOCKET:
+    "The exact text echoed earlier in this thread was hibernation-anchor-20260730162929."
+    echoCalls 1
+```
+
+The strong form: **the same TCP connection**, open before the eviction and still
+open after it. A new object received a frame on a socket its predecessor
+accepted. The turn afterwards shows the wake is *usable* — the woken instance
+had nothing in memory and recovered an anchor that exists only in rows written
+before it existed.
+
+### ✅ Arm C — evict first, then resume
+
+A **0 ms old** instance (`boots` 5) replayed **812 events it never produced**,
+byte-identical to the stored transcript. Its memory was new, so every byte came
+out of the `events` table. This is what makes "the stream is the table, not the
+connection" demonstrated rather than described.
+
+### 📏 Measured: ~10 s to eviction
+
+`bun scripts/eviction-probe.ts` — one socket, silent between probes, **zero
+model tokens**:
+
+```
+  idle(s)  evicted        idle(s)  evicted
+        1      0/3              6      0/3
+        2      0/3              7      0/3
+        5      0/3              8      0/3
+       10      3/3              9      0/3
+       20      3/3
+```
+
+Boundary **between 9 s and 10 s**, sharp: 0/12 at ≤9 s, 6/6 at ≥10 s. `boots`
+rose exactly once per wake (1→7); `ageMs` climbed while resident (up to 91 658
+ms on a 9 s cadence, so it is the *gap* being measured, not total age) and read
+0 on every wake; `sockets` read 1 throughout. **Not a platform guarantee** —
+one account, one Worker, one client location, no load.
+
+### Three design points not to unpick
+
+1. **`serializeAttachment` holds one bit, `live`, and it closes a real hole.** A
+   socket is in `ctx.getWebSockets()` from the instant the upgrade completes, so
+   without it a client reconnecting mid-turn would receive *live* events before
+   the ones it *missed* and render them out of order and then again on replay.
+   Sockets are attached-but-not-live until their replay finishes. It is in the
+   attachment rather than a `Map` because the DO can be evicted between the
+   upgrade and the resume frame.
+2. **`handleResume` is synchronous, and that is the correctness argument.** No
+   `await` between reading `eventsSince(lastSeq)` and marking the socket live,
+   so no broadcast can interleave — nothing sent twice because the socket went
+   live during its own replay, nothing dropped in the seam.
+3. **A cursor ahead of the log is refused, not clamped.** Clamping would look to
+   the client like a successful resume onto a stream it is not synchronised
+   with. `"3"` and `7.5` both satisfy SQLite's `WHERE seq > ?` and would replay
+   something almost right, which is worse than replaying nothing.
+
+`turnInFlight` stayed in instance memory as feat-007 intended. After a wake it
+reads `false`, which is the truth, and it now rides on the `resumed` frame so a
+client whose transcript ends without a `done` is *told* the turn was cut off
+rather than waiting for tokens that will never come.
+
+### 🎥 The recording is NOT done
+
+`public/client.html` is ready for it — the cursor **and** the rendered text
+persist in `localStorage` per thread, so closing the tab mid-stream and
+reopening restores the pane and replays only what was missed. **The secret is
+deliberately not persisted** (long-lived, already rotated once for being written
+somewhere readable), so reopening means pasting it again. Recording is
+human-only work and feat-021 owns it.
+
+### What feat-008 does NOT establish
+
+- **No mechanism for the 10 s threshold.** Measured, not explained.
+- **A turn interrupted by an eviction is lost, not resumed.** The provider
+  stream dies with the object; the client is told and nothing restarts it.
+  Re-running a turn that already spent tokens and wrote rows is a different
+  feature and was not built.
+- **One socket per test, one thread, no load.** Fan-out under hibernation is
+  untested.
+- **Replay is unbounded** below `eventsSince`'s 10 000-row limit. A client
+  resuming from 0 on a long thread gets the whole thread; no pagination, and the
+  cost of a large replay is unmeasured.
 
 ## feat-003: the gate is cleared
 
@@ -107,6 +256,13 @@ finding. Chase it if it reappears.
 | Negative control | identical prompt, fresh thread | *"This is our first interaction."* |
 | One transaction per write | `ts` of paired rows read back out of the tables | `start`+user equal; `tool_result`+toolResult equal |
 | Transaction rolls back | `bun:sqlite`-backed unit test, event fails to serialize | neither the message row nor the event lands |
+| **Resume, deployed** | socket killed mid-stream at seq 23 (no close frame), reconnect, `{"type":"resume","lastSeq":23}` | 798 events, **0 duplicated, 0 missing**, client text byte-identical to the `messages` row |
+| **That arm evicted nothing** | `instance.id` on both connections | `1311a7e6-…` both times, `boots` still 1 — reported as resume, not hibernation |
+| **Eviction, deployed** | 10 s idle on a socket that never reconnects | id changed, `boots` 2→3, `ageMs` 0, `sockets` 1 |
+| **The wake is usable** | turn on the woken instance, same socket | recovered `hibernation-anchor-20260730162929` and `echoCalls: 1` from pre-eviction rows |
+| **Replay after eviction** | fresh socket after 25 s quiet, `resume` from 0 | 0 ms old instance replayed 812 events byte-identical to the transcript |
+| **Eviction threshold** | `scripts/eviction-probe.ts`, 1/2/5/6/7/8/9/10/20 s | 0/12 at ≤9 s, 6/6 at ≥10 s |
+| Resume frame refusals, deployed | bad cursors and an unknown type | `lastSeq` ahead of the log, negative, `"3"`, absent, and `"replay"` all rejected |
 
 ## feat-007 — what was built
 
@@ -434,6 +590,21 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 - **`LOADER.get(null, …)` stays.** A named cached isolate would collapse many
   billable unique Dynamic Workers into one — and would falsify "fresh isolate
   per call".
+- **Resume and hibernation are two claims and get two names.** A mid-stream
+  disconnect proves resume and nothing else, because the turn's awaited promise
+  pins the instance. Any hibernation claim has to be backed by `instance.id`
+  changing and `boots` rising, from a frame on a socket that was already open.
+- **Instance identity is reported, never asserted.** `id` is in memory only so a
+  successor cannot fake it; `boots` is durable so a successor can report it;
+  neither is derived from the other.
+- **The replay handler is synchronous on purpose**, because that is what makes
+  "no duplicated and no missing" a property of the code rather than a
+  coincidence of timing.
+- **A resume cursor ahead of the log is refused, not clamped.**
+- **The acceptance checker concatenates naively.** Deduplicating by `seq` in the
+  checker would hide the defect the check exists to find.
+- **The shared secret is never written to `localStorage`.** Reopening the tab
+  means pasting it again; that is the correct trade for a long-lived secret.
 - Local-first development; deploy for the demo and the final sweep only.
 - No backdated commits; public repo, honest history.
 
@@ -449,6 +620,18 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
   the `echo` tool round-trip work on the deployed Worker.
 - **Deploys are not atomic** — ~3 minute window where the previous version still
   serves a share of traffic. Relevant to feat-008, which will deploy repeatedly.
+- **A turn interrupted by a real eviction is lost, not resumed.** If the object
+  dies mid-turn the provider stream dies with it. The client is told
+  (`turnInFlight:false` with no `done`) and nothing restarts it. Re-running a
+  turn that already spent tokens and wrote rows was not built and is not
+  claimed.
+- **Hibernation was tested with one socket on one thread, with no load.**
+  Fan-out under eviction — several sockets on one thread, woken together — is
+  untested. So is a replay large enough to matter (`eventsSince` caps at 10 000
+  rows and there is no pagination).
+- **The ~10 s eviction threshold is a measurement, not a platform guarantee.**
+  One account, one Worker, one client location, idle thread. Do not quote it as
+  a property of Durable Objects.
 - **The real cost risk is not Cloudflare.** feat-019 is 15 tasks × 2 arms × 3
   model tiers = 90 runs per sweep against GLM. Unmeasured, and the coding plan
   publishes no rates — feat-017 must record actual spend before any sweep runs
@@ -463,42 +646,37 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 3. Review this handoff.
 4. Run `./init.sh`.
 5. Nothing to check on billing — Workers Paid is in place and M0 is closed.
+6. Nothing outstanding from feat-008 except the **demo recording**, which is
+   human-only work and belongs to feat-021. Do not re-run the acceptance to
+   "confirm" it; re-run it only if you change the resume path.
 
 ## Recommended Next Step
 
-**feat-008 — hibernation and resumable streams. This is the demo shot; record
-it.**
+**feat-009 — measure the DO SQLite row ceiling. `[MEASUREMENT]`, so it becomes a
+resume claim.**
 
-Acceptance (T1.4): start a long turn, close the tab mid-stream, reopen. The full
-response is present with **no duplicated and no missing tokens**, verified by
-comparing the reassembled client text against the stored `messages` row byte for
-byte.
+Write BLOBs of increasing size (256 KB, 512 KB, 1 MB, 1.5 MB, 2 MB, 4 MB…) until
+it fails, record **the exact failing size and the exact error text** in
+`docs/DECISIONS.md`, then set the spillover threshold below it with a stated
+margin. **Do not assume 1.5 MB because the reference project used it.**
 
-What feat-007 already left in place, and should not be rebuilt:
+**Take it against a deployed DO, not local SQLite.** It was deliberately skipped
+in earlier sessions for exactly this reason, and the account is paid now, so
+there is no excuse left. Local limits are not guaranteed to match production and
+this number ends up on a resume.
 
-1. **`ctx.acceptWebSocket` is already the accept path** and fan-out already comes
-   from `ctx.getWebSockets()`. There is no in-memory socket registry to remove.
-2. **`/thread/:id/events?since=<seq>` already answers the replay query** —
-   verified returning exactly seq 61..86 on a finished thread.
-3. **Every frame already carries `seq`**, and `attached` already reports
-   `lastEventSeq`, so the client can track its cursor from the first connection.
-   `public/client.html` already does.
-4. **`turnInFlight` is deliberately in instance memory.** Read the comment in
-   `src/agent-thread.ts` before touching it.
+feat-004 (the R2 round-trip) is equally available and is the other dependency of
+feat-010. Its original question — did the account need a card — is already
+settled: a card is on file for Workers Paid. What is left is the byte-identical
+round-trip, locally and deployed.
 
-What is genuinely missing: a `{type:"resume", lastSeq}` client frame, the
-replay-then-go-live handover, `serializeAttachment` if per-connection state is
-ever needed, and **an actual eviction test**. feat-007 proved none of this and
-claimed none of it.
+**Two traps still carried forward:**
 
-Two traps carried forward:
-
-- **Verify deployed, not locally.** feat-007 measured 5 deltas / 3 distinct
-  arrival moments locally against 85 / 83 deployed, same code, same day.
-- **Deploys are not atomic** — roughly a 3-minute window where the previous
-  version still serves a share of traffic, even with `deployments list` reporting
-  100%. feat-008 will deploy repeatedly.
-
-Also still open and independent of M1: feat-004 (R2 round-trip) and feat-009
-(the SQLite row ceiling, a `[MEASUREMENT]` that should be taken against a
-deployed DO).
+- **Verify deployed, not locally.** Local `wrangler dev` coalesces the provider
+  stream; feat-007 measured 5 deltas / 3 distinct arrival moments locally
+  against 85 / 83 deployed, same code, same day. feat-008 used local runs only
+  to check the protocol's shape.
+- **Deploys are not atomic.** feat-008 saw 8/12 upgrades on the new version
+  immediately after `wrangler deploy` and 12/12 after 45 s. There is now a cheap
+  check for it: connect a socket and see whether the `attached` frame carries a
+  field the new version added.

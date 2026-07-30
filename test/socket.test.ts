@@ -26,6 +26,39 @@ describe("parseClientMessage", () => {
     expect(Object.keys(parsed.message)).toEqual(["type", "prompt"]);
   });
 
+  test("a resume frame carries the client's own cursor", () => {
+    expect(parseClientMessage('{"type":"resume","lastSeq":42}')).toEqual({
+      ok: true,
+      message: { type: "resume", lastSeq: 42 },
+    });
+    // 0 is the cursor of a client that has seen nothing, and it replays the
+    // whole thread. It is a legitimate value, not a missing one.
+    expect(parseClientMessage('{"type":"resume","lastSeq":0}')).toEqual({
+      ok: true,
+      message: { type: "resume", lastSeq: 0 },
+    });
+  });
+
+  test("a cursor that is not a whole number is refused, not coerced", () => {
+    // `seq` is a SQLite AUTOINCREMENT primary key. `"7"` and `7.5` would both
+    // satisfy `WHERE seq > ?` and replay something almost right, which is worse
+    // than replaying nothing.
+    const cases: [string, RegExp][] = [
+      ['{"type":"resume"}', /`lastSeq` must be an integer/],
+      ['{"type":"resume","lastSeq":"7"}', /`lastSeq` must be an integer/],
+      ['{"type":"resume","lastSeq":7.5}', /`lastSeq` must be an integer/],
+      ['{"type":"resume","lastSeq":null}', /`lastSeq` must be an integer/],
+      ['{"type":"resume","lastSeq":-1}', /must not be negative/],
+    ];
+
+    for (const [frame, expected] of cases) {
+      const parsed = parseClientMessage(frame);
+      expect(parsed.ok).toBe(false);
+      if (parsed.ok) continue;
+      expect(parsed.error).toMatch(expected);
+    }
+  });
+
   test("binary frames are refused, not decoded", () => {
     expect(parseClientMessage(new ArrayBuffer(8))).toEqual({
       ok: false,
@@ -39,8 +72,8 @@ describe("parseClientMessage", () => {
       ["[1,2,3]", /must be a JSON object/],
       ['"a string"', /must be a JSON object/],
       ["null", /must be a JSON object/],
-      ['{"type":"resume","lastSeq":3}', /unknown frame type/],
       ['{"prompt":"hello"}', /unknown frame type/],
+      ['{"type":"replay","lastSeq":3}', /unknown frame type/],
       ['{"type":"prompt"}', /non-empty string/],
       ['{"type":"prompt","prompt":"   "}', /non-empty string/],
       ['{"type":"prompt","prompt":42}', /non-empty string/],

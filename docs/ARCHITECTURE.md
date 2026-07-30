@@ -99,9 +99,33 @@ replayed event and a live one carry the same number from the same source, and
 events are persisted **before** they are emitted: a client is never shown a `seq`
 it could not resume from.
 
+One thing the client must not do is receive live events before the ones it
+missed. A socket is in `ctx.getWebSockets()` from the instant the upgrade
+completes, so each connection carries a `live` bit in its `serializeAttachment`
+and joins the broadcast only when its replay has finished. The replay handler is
+synchronous end to end, so no commit can interleave between reading the rows and
+joining — which is what makes "no duplicated and no missing" a property of the
+code rather than of the timing.
+
 This is also what makes hibernation safe. The DO can be evicted from memory
-between tokens; the WebSocket survives via the Hibernation API and the event
-log survives in SQLite, so waking up is just resuming the cursor.
+between turns; the WebSocket survives via the Hibernation API and the event log
+survives in SQLite, so waking up is just resuming the cursor.
+
+**"Between turns", not "between tokens" — corrected in feat-008 against a
+measurement.** This document previously said between tokens, and that is wrong:
+a running turn is an awaited promise inside `webSocketMessage`, and the pending
+promise pins the instance in memory for the turn's whole duration. Nothing is
+evicted mid-stream. The eviction window is the idle gap *between* turns, and it
+was measured at **between 9 s and 10 s** of silence on this deployment (0/12
+evictions at ≤9 s, 6/6 at ≥10 s — `docs/DECISIONS.md`, and it is a measurement,
+not a platform guarantee).
+
+The consequence is worth being blunt about: **a turn interrupted by a real
+eviction is lost, not resumed.** The provider stream dies with the object. The
+client is told — `resumed` carries `turnInFlight`, so a transcript ending
+without a `done` is reported as cut off rather than pending — and nothing
+restarts it. What survives an eviction is everything already committed, which is
+every token the client was ever shown.
 
 ## Transport
 

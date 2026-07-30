@@ -5,18 +5,31 @@
  * runtime, matching `parseRoute` and `checkAuth`. The Durable Object's
  * `webSocketMessage` handler does nothing but call this and act on the result.
  *
- * The vocabulary is one message wide today. feat-008 adds `lastSeq` to the
- * resume path; the discriminated `type` field exists now so that addition does
- * not have to reinterpret an existing shape.
+ * The vocabulary is two frames wide. feat-007 had only `prompt` and rejected
+ * everything else by name, including `resume`; feat-008 added `resume` against
+ * the discriminated `type` field that was put here for it.
  */
 
 /** A frame the client sent. */
-export type ClientMessage = {
-  type: "prompt";
-  prompt: string;
-  /** Optional model id; `resolveModel` rejects unknown ids rather than falling back. */
-  model?: string;
-};
+export type ClientMessage =
+  | {
+      type: "prompt";
+      prompt: string;
+      /** Optional model id; `resolveModel` rejects unknown ids rather than falling back. */
+      model?: string;
+    }
+  | {
+      /**
+       * Join the live stream, replaying everything after `lastSeq` first.
+       *
+       * `lastSeq` is the highest `seq` this client has actually seen — 0 from a
+       * client that has seen nothing, which replays the thread from the
+       * beginning. It is the client's own cursor and not a request for a range:
+       * the server decides what follows it.
+       */
+      type: "resume";
+      lastSeq: number;
+    };
 
 export type ParsedClientMessage =
   | { ok: true; message: ClientMessage }
@@ -47,12 +60,26 @@ export function parseClientMessage(
     return { ok: false, error: "frame must be a JSON object" };
   }
 
-  const { type, prompt, model } = body as Record<string, unknown>;
+  const { type, prompt, model, lastSeq } = body as Record<string, unknown>;
+
+  if (type === "resume") {
+    // An integer, because it is compared against a SQLite AUTOINCREMENT
+    // primary key. `5.5` or `"5"` would still satisfy `> ?` in SQLite and
+    // replay something plausible, which is the kind of nearly-right that a
+    // cursor must not tolerate.
+    if (typeof lastSeq !== "number" || !Number.isInteger(lastSeq)) {
+      return { ok: false, error: "`lastSeq` must be an integer" };
+    }
+    if (lastSeq < 0) {
+      return { ok: false, error: "`lastSeq` must not be negative" };
+    }
+    return { ok: true, message: { type, lastSeq } };
+  }
 
   if (type !== "prompt") {
     return {
       ok: false,
-      error: `unknown frame type ${JSON.stringify(type)}; expected "prompt"`,
+      error: `unknown frame type ${JSON.stringify(type)}; expected "prompt" or "resume"`,
     };
   }
 

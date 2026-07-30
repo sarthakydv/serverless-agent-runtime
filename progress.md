@@ -2,9 +2,10 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-30 (session 5)
-**Active Feature:** none — feat-007 closed
-**Next Feature:** feat-008 — hibernation and resumable streams (the demo shot)
+**Last Updated:** 2026-07-30 (session 6)
+**Active Feature:** none — feat-008 closed. **M1 is complete.**
+**Next Feature:** feat-004 (R2 round-trip) or feat-009 (SQLite row ceiling
+`[MEASUREMENT]`) — both unblocked, neither started
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -67,6 +68,33 @@
       `server.accept()` so no socket registry lives in instance memory, but **no
       hibernation claim is made** — that is feat-008.
 
+- [x] **feat-008** — hibernation and resumable streams. **M1 is complete.**
+      Two claims, proved separately and reported separately, because they are
+      not the same claim:
+      - **Resume across a dropped connection.** The socket is killed mid-stream
+        with no close frame after 20 deltas; 3 s pass with nobody attached; a
+        new connection sends `{type:"resume", lastSeq:23}`. 798 events across
+        two connections, **no duplicated seq and no missing seq**, and the
+        client's reassembled text is **byte-identical to the stored `messages`
+        row** (7 884 chars). Corroborated out of the DO's own tables the way
+        feat-006/007 did.
+      - **The DO really hibernates.** Proved on a socket that never
+        reconnects: after 10 s idle the `instance.id` changed, `boots` (a row
+        only the constructor increments) went 2→3, `ageMs` read 0, and
+        `sockets` still read 1 — a new object holding the connection its
+        predecessor accepted. A turn on the woken instance recovered a string
+        that exists only in rows written before the eviction.
+      - **And the honest negative:** the mid-stream disconnect **evicted
+        nothing** — same `instance.id`, `boots` unchanged — because the turn's
+        awaited promise pins the object. The harness prints that conclusion
+        itself. Arm C puts the two in the order that tests the real claim:
+        evict first, *then* resume, and a **0 ms old** instance replayed 812
+        events it never produced, byte-identical to the transcript.
+      - **Measured:** an idle DO with an open hibernatable WebSocket is evicted
+        **between 9 s and 10 s** of silence — 0/12 at ≤9 s, 6/6 at ≥10 s. Not a
+        platform guarantee; see `docs/DECISIONS.md` for the caveat.
+      **The demo recording is NOT done** — human-only work, owned by feat-021.
+
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
       with this project is Dynamic Workers (1,000 unique/mo included, then
@@ -76,30 +104,30 @@
 
 ### What's In Progress
 
-- Nothing. feat-007 closed; no feature is `in-progress`. **feat-008 has not been
-  started** — this session was scoped to feat-007 and nothing else.
+- Nothing. feat-008 closed; no feature is `in-progress`. **feat-009 has not been
+  started** — this session was scoped to feat-008 and nothing else.
 
 ### What's Next
 
-1. **feat-008 — hibernation and resumable streams. The demo shot.** Most of what
-   it needs already exists and was exercised in feat-007:
-   - `ctx.acceptWebSocket` is already the accept path, and fan-out already comes
-     from `ctx.getWebSockets()`, so **there is no in-memory socket registry to
-     unpick.** The only instance state is a `turnInFlight` boolean, deliberately
-     so — read the note on it in `src/agent-thread.ts` before changing it.
-   - `/thread/:id/events?since=<seq>` already answers the replay query
-     correctly — verified returning exactly seq 61..86 on a finished thread.
-   - Every frame the client sees already carries `seq`, and `attached` already
-     reports `lastEventSeq`, so a client can track its cursor today.
-   What is genuinely missing: a `{type:"resume", lastSeq}` client frame, the
-   replay-then-go-live handover, `serializeAttachment` if per-connection state
-   is ever needed, and **an actual eviction test** — feat-007 proved none of
-   this and deliberately claimed none of it.
-2. **Verify deployed, not locally.** Unchanged and still the one process trap.
-   Local `wrangler dev` batches: feat-007 measured 5 deltas / 3 distinct arrival
-   moments locally against 85 / 83 deployed, same code, same day.
-3. feat-004 (R2) and feat-009 (SQLite ceiling) remain unblocked — the account is
-   paid, so both of their "needs a plan" objections are gone.
+1. **feat-009 — measure the DO SQLite row ceiling `[MEASUREMENT]`.** Tagged as a
+   resume claim, so it must be taken against a **deployed** DO, not local
+   SQLite. Write BLOBs of increasing size until it fails; record the exact
+   failing size and error text, then set the spillover threshold below it with
+   stated margin. **Do not assume 1.5 MB.** It unblocks feat-010 and the whole
+   filesystem chain.
+2. **feat-004 — R2 round-trip, local and deployed.** The "did the account need a
+   card?" question it was written to answer is already settled (a card is on
+   file for Workers Paid), so what is left is the byte-identical round-trip in
+   both environments. feat-010 needs it.
+3. **Verify deployed, not locally.** Unchanged and still the one process trap.
+   Local `wrangler dev` batches the provider stream: feat-007 measured 5 deltas
+   / 3 distinct arrival moments locally against 85 / 83 deployed, same code,
+   same day. feat-008 used local runs only to check the protocol's shape.
+4. **The demo recording is outstanding and is not an agent's job.** feat-021
+   owns it. `public/client.html` is ready for it: the cursor and the rendered
+   text persist in `localStorage` per thread, so closing the tab mid-stream and
+   reopening restores the pane and replays only what was missed. The secret is
+   deliberately not persisted, so reopening means pasting it again.
 
 ## Blockers / Risks
 
@@ -185,6 +213,27 @@
   used to route around the gate. They would have made the deploy succeed while
   making the architecture claim false, which AGENTS.md rules out explicitly.
 
+## Files Modified — session 6 (feat-008)
+
+- Added: `scripts/lib/ws.ts` (a raw-TCP WebSocket client — the only kind that
+  can drop a connection with no close frame, and the only headless witness for
+  the browser's subprotocol auth path), `scripts/resume-demo.ts` (arms A/B/C),
+  `scripts/eviction-probe.ts` (the 9 s/10 s measurement; spends no model tokens)
+- Updated: `src/wire.ts` (`InstanceInfo`, the `resumed` frame), `src/socket.ts`
+  (`{type:"resume", lastSeq}`), `src/agent-thread.ts` (instance identity, the
+  `boots` counter, `serializeAttachment` live-gating, `handleResume`),
+  `public/client.html` (cursor + rendered text in `localStorage`),
+  `test/socket.test.ts`, `test/agent.test.ts`, `docs/DECISIONS.md`,
+  `feature_list.json`, `progress.md`, `session-handoff.md`
+- No dependencies added.
+
+## Files Modified — session 5 (feat-007)
+
+- Added: `src/socket.ts`, `test/socket.test.ts`, `public/client.html`,
+  `scripts/ws-client.ts`, `scripts/raw-ws.ts`
+- Updated: `src/wire.ts`, `src/agent-thread.ts`, `src/routes.ts`, `src/auth.ts`,
+  `src/index.ts`, tests, docs.
+
 ## Files Modified — session 4 (feat-006)
 
 - Added: `src/transcript.ts`, `test/transcript.test.ts`
@@ -231,6 +280,21 @@
       same after the restart. Turn 2 on the restarted process answered
       `transcript-anchor-8812` / `1` from restored rows; the identical prompt on
       a fresh thread answered *"This is our first interaction."*
+- [x] feat-007 — 85 text deltas in 83 distinct arrival milliseconds in
+      `public/client.html`, deployed, reassembling byte-identical to
+      `done.text`; the DO committed the same 85 at 82 distinct timestamps.
+- [x] feat-008 — **two results, kept apart.** (a) Socket killed mid-stream with
+      no close frame at seq 23; reconnect and `{"type":"resume","lastSeq":23}`;
+      798 events across two connections, **DUPLICATED seqs none, MISSING seqs
+      none**, client text byte-identical to the stored `messages` row (7 884
+      chars), server-side 798 rows gapless. **That arm evicted nothing** —
+      `instance.id` `1311a7e6-…` on both connections, `boots` still 1. (b) On a
+      socket that never reconnects, 10 s idle: id `24dd046a-…` → `0d2834a3-…`,
+      `boots` 2→3, `ageMs` 0, `sockets` 1 — and the woken instance recovered
+      `hibernation-anchor-20260730162929` from rows written before the
+      eviction. (c) Evict first, then resume: a 0 ms old instance replayed 812
+      events byte-identical to the transcript. Eviction threshold measured at
+      **between 9 s and 10 s**, 0/12 at ≤9 s and 6/6 at ≥10 s.
 
 ## Notes for Next Session
 
@@ -238,10 +302,16 @@ Reference material: camelAI's write-up on moving off VMs, and
 https://github.com/qaml-ai/camelAI. We are reproducing the architectural idea
 at one-person scale, not the product.
 
-**The plan question is resolved and M3 is no longer blocked.** Workers Paid is
-in place, feat-003 is `done`, and feat-014 can reach a deployed URL. Feature
-order is unchanged though — M1 first (feat-006 → feat-008), because feat-014
-depends on feat-013 and the whole filesystem chain, not on the gate.
+**M1 is complete** (feat-005 → feat-008). M3 is unblocked by plan but not by
+dependency: feat-014 needs feat-013 and the whole filesystem chain, so M2 is
+next, and its first task is a `[MEASUREMENT]`.
+
+**The one thing to carry forward from feat-008 that is not about feat-008:**
+instance identity is now on every socket frame — `instance.id` (in memory
+only), `boots` (a `meta` row only the constructor increments), `ageMs` and
+`sockets`. Any future claim about a Durable Object's lifetime can be checked
+against those rather than asserted. Reading them over HTTP is self-defeating,
+because the request constructs the object it is asking about.
 
 **Deployed state, for whoever picks this up:**
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, secrets
@@ -250,4 +320,7 @@ needs `x-agent-secret: <AGENT_SHARED_SECRET>`; the value is in `.dev.vars`
 locally. **Deploys do not take effect atomically** — for ~3 minutes after
 `wrangler deploy`, roughly 1 request in 6 was still served by the previous
 version even though `wrangler deployments list` said 100%. Set secrets before
-deploying code that depends on them, not after.
+deploying code that depends on them, not after. feat-008 saw the same thing
+again — 8/12 upgrades on the new version immediately after deploy, 12/12 after
+45 s — and now has a cheap way to check it: connect a socket and look at
+whether the `attached` frame carries a field the new version added.

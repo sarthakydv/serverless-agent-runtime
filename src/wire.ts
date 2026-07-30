@@ -103,25 +103,82 @@ export function addUsage(
 export type StreamedEvent = WireEvent & { seq: number };
 
 /**
+ * Who is answering right now — read out of the runtime, not asserted by us.
+ *
+ * This exists for one reason: **closing a tab is not the same event as the
+ * Durable Object being evicted.** A client that reconnects and gets its missing
+ * tokens has demonstrated resume; it has demonstrated nothing at all about
+ * hibernation unless the instance it reconnected to is provably not the
+ * instance it left. These four fields are what separate the two claims:
+ *
+ * - `id` — minted in memory by the instance that reports it, and held nowhere
+ *   else. A successor instance cannot reproduce it and a live instance cannot
+ *   change it. Same id across a disconnect means **nothing was evicted**.
+ * - `boots` — a row in the DO's own SQLite, incremented **only in the
+ *   constructor**. It counts constructor entries, so it rises if and only if
+ *   the class was instantiated again. Durable, so a fresh instance can still
+ *   read what its predecessors did.
+ * - `ageMs` — how long this instance has existed. A woken instance reports a
+ *   small number no matter how old the thread is.
+ * - `sockets` — `ctx.getWebSockets().length`. On a wake this is what shows the
+ *   *connection* outlived the *instance*: a brand-new object, boots one higher,
+ *   still holding the socket the runtime kept open for it. That is hibernation
+ *   rather than a reconnect.
+ *
+ * Reading this over HTTP (`/history`) is self-defeating — the request itself
+ * constructs the object it is asking about. It is honest only over a socket
+ * that was already open.
+ */
+export interface InstanceInfo {
+  id: string;
+  boots: number;
+  ageMs: number;
+  sockets: number;
+}
+
+/**
  * Frames about the *connection* rather than about the turn. These are never
  * stored and never numbered.
  *
- * They are a separate union on purpose. `seq` is the resume cursor, and
- * feat-008 replays `WHERE seq > lastSeq` against the `events` table; anything
- * that carried a `seq` without being a row in that table would be a second
+ * They are a separate union on purpose. `seq` is the resume cursor, and the
+ * replay is `WHERE seq > lastSeq` against the `events` table; anything that
+ * carried a `seq` without being a row in that table would be a second
  * numbering, and a resuming client could not tell the two apart. So a socket
  * frame reports the cursor (`lastEventSeq`, read from the events table) and
  * never mints one.
  *
  * - `attached` — sent once per connection. `lastEventSeq` is where this thread's
  *   log currently ends, which is the cursor a client that has seen nothing
- *   should resume from.
+ *   should resume from. **An attached socket is not yet a live one** — see
+ *   `resumed`.
+ * - `resumed` — the answer to a `{type:"resume", lastSeq}` frame, sent
+ *   immediately *before* the replayed events so the client knows how many to
+ *   expect. After the last of them the socket is live, and the next event it
+ *   receives is a new one. `turnInFlight` says whether more is coming at all: a
+ *   thread whose last stored event is not `done` and whose turn is no longer
+ *   running was cut off, and the client is told rather than left waiting.
  * - `rejected` — the client's frame was refused *before* any turn began, so
  *   nothing was written. A provider failure mid-turn is a stored `error` event
  *   instead; the distinction is "did this leave a trace in the transcript".
  */
 export type SocketEvent =
-  | { type: "attached"; thread: string; lastEventSeq: number }
+  | {
+      type: "attached";
+      thread: string;
+      lastEventSeq: number;
+      instance: InstanceInfo;
+    }
+  | {
+      type: "resumed";
+      thread: string;
+      /** The cursor the client asked to resume from. */
+      from: number;
+      /** How many events follow this frame before the stream is live. */
+      replaying: number;
+      lastEventSeq: number;
+      turnInFlight: boolean;
+      instance: InstanceInfo;
+    }
   | { type: "rejected"; message: string };
 
 /** One WebSocket text frame: exactly one JSON object, no framing of our own. */

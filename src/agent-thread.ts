@@ -18,18 +18,45 @@ import {
   addUsage,
   emptyTurnUsage,
   encodeFrame,
+  type InstanceInfo,
   type SocketEvent,
   type StreamedEvent,
   type TurnUsage,
   type WireEvent,
 } from "./wire";
 
+/**
+ * The per-connection state the runtime holds on our behalf while the Durable
+ * Object is not in memory.
+ *
+ * `live` is the whole reason this exists. A socket is attached the moment the
+ * upgrade completes, and `ctx.getWebSockets()` returns it from that instant —
+ * so without a flag, a client that reconnects mid-turn would start receiving
+ * *live* events before it has been sent the ones it *missed*, and would render
+ * them out of order and then again on replay. A socket becomes live only at the
+ * end of its replay, or when it sends a prompt of its own.
+ *
+ * It goes through `serializeAttachment` rather than a `Map` on the instance
+ * because a `Map` is exactly the kind of state hibernation destroys: the DO can
+ * be evicted between the upgrade and the resume frame, and the socket that
+ * comes back must still know whether it had joined.
+ */
+interface Attachment {
+  live: boolean;
+  /** When the upgrade completed. Diagnostic; survives eviction with the socket. */
+  since: number;
+}
+
 const SYSTEM_PROMPT = [
   "You are a coding agent running inside a Cloudflare Durable Object.",
   "You have one tool, `echo`. When the user asks you to echo something, call",
   "it rather than answering from memory, then state both the echoed text and",
   "the echoCallsInThisThread value the tool returned.",
-  "Keep replies to a couple of sentences.",
+  // Was an unconditional "keep replies to a couple of sentences" in feat-005,
+  // where every turn was an echo round-trip. feat-008 needs turns long enough
+  // to be interrupted part-way through, so length is now the user's call.
+  "Answer briefly unless the user asks for a longer answer, and then write the",
+  "length they asked for.",
 ].join(" ");
 
 /**
@@ -59,10 +86,47 @@ export class AgentThread extends DurableObject<Env> {
    * Everything else a client needs is durable and instance-independent: the
    * thread identity is the Durable Object's own id, and the stream is the
    * `events` table. There is no socket set, no buffered text, and no cursor in
-   * memory here — `this.ctx.getWebSockets()` enumerates the live sockets from
-   * the runtime instead, which is what makes feat-008's eviction survivable.
+   * memory here — `this.ctx.getWebSockets()` enumerates the sockets from the
+   * runtime instead, and each socket's own `serializeAttachment` holds whether
+   * it has joined. That is what a woken instance reconstructs from.
+   *
+   * Note what this flag therefore means to a resuming client: `false` on a
+   * thread whose last stored event is not `done` says the turn was cut off, not
+   * that it is between tokens.
    */
   private turnInFlight = false;
+
+  /**
+   * When this instance was constructed. With {@link boots} and
+   * {@link instanceId} it is how a woken instance is told apart from a live
+   * one — see {@link InstanceInfo}.
+   */
+  private readonly constructedAt = Date.now();
+
+  /**
+   * How many times this class has been constructed for this thread, ever.
+   *
+   * A durable counter incremented **only** in the constructor, so it is a count
+   * of constructor entries and nothing else. It is the half of the eviction
+   * evidence that survives the eviction: a fresh instance can report that it is
+   * the fourth, which no purely in-memory marker could do.
+   *
+   * Every wake writes one row. That is the cost of being able to prove a wake
+   * happened, and it is paid once per instantiation, not once per request.
+   */
+  readonly boots: number;
+
+  /**
+   * Minted lazily, held only here, and never written down.
+   *
+   * Lazily because a Durable Object constructor is not a guaranteed place to
+   * call into the crypto API; the first frame that reports identity is. The
+   * value is still one per instance either way, which is the only property that
+   * matters: if a client sees the same id before and after a disconnect, the
+   * object it is talking to was never evicted, and any hibernation claim made
+   * about that disconnect would be false.
+   */
+  private instanceIdValue: string | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -78,6 +142,11 @@ export class AgentThread extends DurableObject<Env> {
         value  INTEGER NOT NULL
       );
     `);
+
+    // Must stay in the constructor body. Moved anywhere else it would count
+    // requests, or wakes-that-did-something, instead of instantiations — and
+    // the evidence rests on it counting exactly instantiations.
+    this.boots = this.increment("boots");
 
     // Creates the `messages` and `events` tables if they are not there yet.
     // Runs on every wake, which is cheap and is what makes a cold DO able to
@@ -125,12 +194,12 @@ export class AgentThread extends DurableObject<Env> {
    * `this.ctx.getWebSockets()` as the fan-out list. Choosing it now is a
    * state-shape decision, so that feat-008 has nothing to unpick.
    *
-   * **It is not a hibernation claim.** Nothing here has been evicted and woken.
-   * There is no `serializeAttachment`, no auto-response, and no resume
-   * protocol; a client that reconnects mid-turn currently rejoins the live
-   * stream and misses what it was disconnected for. Replaying
-   * `WHERE seq > lastSeq` and proving a real eviction is feat-008's check, and
-   * this feature does not pre-claim it.
+   * The socket the runtime holds is what makes hibernation useful here: the DO
+   * can be evicted with this connection still open, and the next frame the
+   * client sends reconstructs the object and is delivered to it. What that does
+   * *not* do on its own is prove anything — see {@link InstanceInfo} for the
+   * three runtime-sourced fields that distinguish a woken instance from one
+   * that never left.
    */
   override async fetch(request: Request): Promise<Response> {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -146,13 +215,24 @@ export class AgentThread extends DurableObject<Env> {
     ];
     this.ctx.acceptWebSocket(server);
 
-    // Where this thread's log currently ends. A client records it as its
-    // starting cursor and advances it from the `seq` on every event after —
-    // which is all feat-008 needs it to have been doing.
+    // Attached, deliberately not live. Until this socket has resumed (or sent
+    // a prompt) it receives no turn events at all, because a socket that
+    // reconnected mid-turn must be sent what it missed *before* what is
+    // happening now, and it cannot be sent both if the live stream is already
+    // reaching it.
+    server.serializeAttachment({
+      live: false,
+      since: Date.now(),
+    } satisfies Attachment);
+
+    // Where this thread's log currently ends. A client with no cursor of its
+    // own resumes from here to skip the history; a client that has one ignores
+    // this and resumes from what it actually saw.
     this.sendTo(server, {
       type: "attached",
       thread: this.tenantId,
       lastEventSeq: this.transcript.summary().lastEventSeq,
+      instance: this.instance(),
     });
 
     // Echo only the plain label, never the subprotocol that carried the secret:
@@ -167,8 +247,18 @@ export class AgentThread extends DurableObject<Env> {
   }
 
   /**
-   * One client frame. Awaited rather than detached: the pending promise is what
-   * keeps this instance alive for the length of the turn.
+   * One client frame.
+   *
+   * This is also the hibernation entry point: if the instance was evicted while
+   * this socket sat open, the runtime constructs the class again and delivers
+   * the frame to the new object. Nothing in here reads instance memory that a
+   * fresh object would not have — `turnInFlight` starts `false`, which is the
+   * truth after a wake, and everything else comes out of SQLite or off the
+   * socket's own attachment.
+   *
+   * A turn is awaited rather than detached: the pending promise is what keeps
+   * the instance alive for the length of the turn, which is exactly why the
+   * mid-stream disconnect in the acceptance check does *not* evict anything.
    */
   override async webSocketMessage(
     ws: WebSocket,
@@ -177,6 +267,11 @@ export class AgentThread extends DurableObject<Env> {
     const parsed = parseClientMessage(message);
     if (!parsed.ok) {
       this.sendTo(ws, { type: "rejected", message: parsed.error });
+      return;
+    }
+
+    if (parsed.message.type === "resume") {
+      this.handleResume(ws, parsed.message.lastSeq);
       return;
     }
 
@@ -192,12 +287,74 @@ export class AgentThread extends DurableObject<Env> {
       return;
     }
 
+    // Prompting joins the live stream at the tip, with no replay: a client
+    // asking for a new turn is asking about what happens next, not about what
+    // it missed. A client that wants both sends `resume` first, which is what
+    // both clients in this repo do.
+    this.setLive(ws);
+
     this.turnInFlight = true;
     try {
       await this.runTurn(parsed.message.prompt, parsed.message.model, ws);
     } finally {
       this.turnInFlight = false;
     }
+  }
+
+  /**
+   * Replay everything after the client's cursor, then put it on the live
+   * stream.
+   *
+   * **This method is synchronous, and that is the correctness argument.** A
+   * turn may be committing and broadcasting events while it runs. Because there
+   * is no `await` between reading the rows and marking the socket live, no
+   * broadcast can interleave: the runtime cannot run another continuation in
+   * the middle of a synchronous block. So the socket sees the replay in full
+   * and then every subsequent event exactly once — nothing sent twice because
+   * it was live during its own replay, and nothing dropped in the seam because
+   * it was committed after the read but before the socket joined.
+   *
+   * A cursor ahead of the log is refused rather than clamped. It means the
+   * client is holding a cursor from a different thread (or from a database that
+   * no longer exists), and silently replaying zero events would look to it like
+   * a successful resume onto a stream it is not actually synchronised with.
+   */
+  private handleResume(ws: WebSocket, lastSeq: number): void {
+    const { lastEventSeq } = this.transcript.summary();
+    if (lastSeq > lastEventSeq) {
+      this.sendTo(ws, {
+        type: "rejected",
+        message:
+          `cannot resume from seq ${lastSeq}: this thread's log ends at ` +
+          `${lastEventSeq}`,
+      });
+      return;
+    }
+
+    const pending = this.transcript.eventsSince(lastSeq);
+
+    // Sent before the events it describes, so a client knows how many frames
+    // stand between it and the live stream instead of inferring it from a gap
+    // in arrival times.
+    this.sendTo(ws, {
+      type: "resumed",
+      thread: this.tenantId,
+      from: lastSeq,
+      replaying: pending.length,
+      lastEventSeq,
+      // False here with an unfinished transcript means the turn died with the
+      // instance that was running it. The client is told so it can stop
+      // waiting; nothing restarts it, because re-running a turn that already
+      // spent tokens and wrote rows is a different feature.
+      turnInFlight: this.turnInFlight,
+      instance: this.instance(),
+    });
+
+    for (const row of pending) {
+      this.sendTo(ws, { ...row.event, seq: row.seq });
+    }
+
+    this.setLive(ws);
   }
 
   /** Complete the closing handshake from our side. */
@@ -332,17 +489,23 @@ export class AgentThread extends DurableObject<Env> {
   }
 
   /**
-   * Send one event to every attached socket.
+   * Send one event to every socket that has joined the live stream.
    *
    * The socket list comes from the runtime, not from a field on this instance.
    * That is the whole reason `ctx.acceptWebSocket` was used: there is no
-   * in-memory registry to lose. A send that throws is swallowed — the socket is
-   * mid-close, and the `events` table is the record of what happened, not the
-   * delivery.
+   * in-memory registry to lose, so this works identically on an instance that
+   * has just been reconstructed from hibernation. A send that throws is
+   * swallowed — the socket is mid-close, and the `events` table is the record
+   * of what happened, not the delivery.
+   *
+   * Sockets that are attached but not yet live are skipped. They are mid-resume
+   * (or have not resumed at all), and sending them a live event would put it
+   * ahead of the replay that is about to deliver it.
    */
   private broadcast(event: StreamedEvent): void {
     const frame = encodeFrame(event);
     for (const ws of this.ctx.getWebSockets()) {
+      if (!this.attachmentOf(ws).live) continue;
       try {
         ws.send(frame);
       } catch {
@@ -351,13 +514,51 @@ export class AgentThread extends DurableObject<Env> {
     }
   }
 
-  /** Send a connection-level frame to one socket. Never stored, never numbered. */
-  private sendTo(ws: WebSocket, event: SocketEvent): void {
+  /** Send one frame to one socket. */
+  private sendTo(ws: WebSocket, event: StreamedEvent | SocketEvent): void {
     try {
       ws.send(encodeFrame(event));
     } catch {
       // Same as above.
     }
+  }
+
+  /**
+   * This socket's state as the runtime is holding it. Anything unreadable is
+   * treated as not-live: a socket whose attachment we cannot parse has not
+   * demonstrably completed a replay, and the failure that loses events is
+   * sending them early, not withholding them until the client resumes.
+   */
+  private attachmentOf(ws: WebSocket): Attachment {
+    const raw = ws.deserializeAttachment();
+    if (raw === null || typeof raw !== "object") {
+      return { live: false, since: 0 };
+    }
+    const { live, since } = raw as Partial<Attachment>;
+    return { live: live === true, since: typeof since === "number" ? since : 0 };
+  }
+
+  /** Put a socket on the live stream, keeping the rest of its attachment. */
+  private setLive(ws: WebSocket): void {
+    ws.serializeAttachment({
+      ...this.attachmentOf(ws),
+      live: true,
+    } satisfies Attachment);
+  }
+
+  /**
+   * Who is answering, read out of the runtime. See {@link InstanceInfo} — this
+   * is the evidence that separates "the client reconnected" from "the Durable
+   * Object was evicted and woken", and it is deliberately not something this
+   * class asserts about itself.
+   */
+  private instance(): InstanceInfo {
+    return {
+      id: (this.instanceIdValue ??= crypto.randomUUID()),
+      boots: this.boots,
+      ageMs: Date.now() - this.constructedAt,
+      sockets: this.ctx.getWebSockets().length,
+    };
   }
 
   /**
@@ -438,15 +639,20 @@ export class AgentThread extends DurableObject<Env> {
       /** Rows that survive repair — what the next turn will actually send. */
       contextMessages: this.transcript.loadMessages().length,
       echoCalls: this.read("echo_calls"),
+      // Reported for completeness, but note what an HTTP read of it means: this
+      // request constructed the object it is describing, so a `boots` seen here
+      // may have been caused by the act of looking. Eviction is only honestly
+      // observed over a socket that was already open.
+      instance: this.instance(),
       transcript: stored,
     };
   }
 
   /**
    * Replay for a resuming client: every event after `seq`, with the commit
-   * timestamp. feat-008 flattens these into `StreamedEvent`s at send time; the
-   * timestamp is here because it is what shows which rows were written in the
-   * same transaction.
+   * timestamp. {@link handleResume} flattens these into `StreamedEvent`s at
+   * send time; the timestamp is here because it is what shows which rows were
+   * written in the same transaction.
    */
   eventsSince(seq: number): StoredEvent[] {
     return this.transcript.eventsSince(seq);
@@ -489,6 +695,7 @@ export interface ThreadHistory {
   lastEventSeq: number;
   contextMessages: number;
   echoCalls: number;
+  instance: InstanceInfo;
   transcript: StoredMessage[];
 }
 

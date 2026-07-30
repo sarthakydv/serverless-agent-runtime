@@ -1353,3 +1353,360 @@ Roughly **60 seconds** from `secret put` to the old value being refused on
 **Not established:** the propagation mechanism or any guaranteed bound on the
 window. Observed on one account, one Worker, one client location. Do not quote a
 duration as a property of the platform.
+
+---
+
+## 2026-07-30 — feat-008: hibernation and resumable streams
+
+Version `a410f505-15ab-4444-9f09-4e05e6dd4d6b`, deployed, `glm-4.7`.
+`bun run typecheck` clean; `bun test` 40 pass / 0 fail (was 37).
+
+### The distinction this feature lives or dies on
+
+**Closing a tab is not the same event as the Durable Object being evicted.**
+While a turn is streaming, the turn is an awaited promise inside
+`webSocketMessage`, and that pending promise pins the instance in memory for its
+whole duration. A client that disconnects mid-stream and reconnects is therefore
+reconnecting to an object that never went anywhere. Demonstrating that and
+calling it "surviving hibernation" would be a false claim, and it is the exact
+false claim this feature is most likely to produce by accident.
+
+So the work is split into three arms with three different names, and the
+evidence for which is which comes out of the runtime rather than out of an
+assertion:
+
+| field | where it comes from | what it proves |
+|---|---|---|
+| `instance.id` | `crypto.randomUUID()` held only in instance memory | unchanged ⇒ **nothing was evicted** |
+| `instance.boots` | a `meta` row incremented **only in the DO constructor** | rises ⇒ the class was instantiated again |
+| `instance.ageMs` | `Date.now() - constructedAt` | small on an old thread ⇒ the object is new |
+| `instance.sockets` | `ctx.getWebSockets().length` | ≥1 on a new instance ⇒ the *connection* outlived the *instance* |
+
+`boots` is durable so a successor can report it; `id` is not, so a successor
+cannot fake it. Neither is derived from the other.
+
+**Reading any of this over HTTP is self-defeating** — the request constructs the
+object it is asking about. Every eviction number below comes from a frame on a
+socket that was already open.
+
+---
+
+### MEASUREMENT — how long an idle Durable Object with an open hibernatable WebSocket stays resident
+
+**Ran:**
+
+```
+bun scripts/eviction-probe.ts https://serverless-agent-runtime.saarthak-yadav.workers.dev \
+    feat008-evict  --intervals 1,2,5,10,20 --repeats 3
+bun scripts/eviction-probe.ts … feat008-evict2 --intervals 6,7,8,9  --repeats 3
+```
+
+One WebSocket, opened once and never reopened. Between probes it sends nothing.
+Each probe is `{type:"resume", lastSeq:<tip>}`, which replays zero events and
+exists only to elicit a `resumed` frame carrying the instance identity.
+
+**Got:**
+
+```
+  idle(s)  probe  boots  ageMs  sockets  instance changed?
+        1      1      1   1225        1  no, still resident
+        1      2      1   2329        1  no, still resident
+        1      3      1   3436        1  no, still resident
+        2      1      1   5538        1  no, still resident
+        2      2      1   7641        1  no, still resident
+        2      3      1   9750        1  no, still resident
+        5      1      1  14854        1  no, still resident
+        5      2      1  19957        1  no, still resident
+        5      3      1  25062        1  no, still resident
+       10      1      2      0        1  YES — 3bb181b3 -> 980c466f
+       10      2      3      0        1  YES — 980c466f -> cfccc25a
+       10      3      4      0        1  YES — cfccc25a -> a0b73ee9
+       20      1      5      0        1  YES — a0b73ee9 -> 1944c960
+       20      2      6      0        1  YES — 1944c960 -> 088b5f37
+       20      3      7      0        1  YES — 088b5f37 -> c24bad03
+
+  second run, narrowing:
+        6    1-3      1   6179 / 12311 / 18459    no, still resident
+        7    1-3      1  25588 / 32717 / 39851    no, still resident
+        8    1-3      1  47989 / 56121 / 64251    no, still resident
+        9    1-3      1  73384 / 82515 / 91658    no, still resident
+
+  idle(s)  evicted        idle(s)  evicted
+        1      0/3              6      0/3
+        2      0/3              7      0/3
+        5      0/3              8      0/3
+       10      3/3              9      0/3
+       20      3/3
+```
+
+**Concluded:** the boundary sits **between 9 s and 10 s of silence**, and it is
+sharp: 0/12 evictions at ≤9 s, 6/6 at ≥10 s, with no mixed interval.
+
+Three independent signals agree on every row and none of them is derived from
+another:
+
+- `boots` rose by exactly one per observed wake, 1 → 7, and never otherwise.
+- `ageMs` climbed monotonically while resident (1 225 → 25 062 ms in the first
+  run; 6 179 → 91 658 ms in the second) and read **0** on every wake. The second
+  run's instance survived **91 s of wall clock** on a 9 s probe cadence, so what
+  is being measured is the *gap*, not the object's total age.
+- `sockets` read 1 on every row including the wakes. Nothing reconnected: the
+  same TCP connection was open before and after each eviction, and the new
+  instance was holding it.
+
+**Not established:** the mechanism or any guaranteed bound. One account, one
+Worker, one client location, an idle thread, no load. Cloudflare does not
+promise a number here and this is not one. Do not quote it as a platform
+property; quote it as "measured at 10 s on this deployment, twice".
+
+---
+
+### ARM A — the spec's acceptance check: disconnect mid-stream, reconnect, resume
+
+**Ran:**
+
+```
+bun scripts/resume-demo.ts https://serverless-agent-runtime.saarthak-yadav.workers.dev \
+    feat008-armA --arm a --cut-after 20
+```
+
+Connection A resumes at the tip, prompts, and after **20** text deltas the TCP
+connection is dropped **with no WebSocket close frame** — what an abruptly
+killed tab produces, not a negotiated close. Three seconds pass with nobody
+attached. Connection B opens and sends `{type:"resume", lastSeq:23}`.
+
+**Got:**
+
+```
+  A instance        id=1311a7e6-f248-45ce-829e-d94162509523 boots=1 ageMs=303 sockets=1
+  A +427ms    seq   1  start     model=glm-4.7
+  A +3002ms   seq   2  tool_call echo {"text":"hibernation-anchor-20260730162929"}
+  A +3002ms   seq   3  tool_result echo isError=false {"echoed":"…","echoCallsInThisThread":1}
+  A +43414ms  seq   4  text      "The e"
+  …
+  >>> KILLING THE SOCKET after 20 deltas, at seq 23. No close frame.
+  A cut at seq 23 having rendered 135 chars from 20 deltas
+  ... waiting 3s with nobody attached ...
+  B attached        lastEventSeq=92        <- the turn advanced 69 events with no client
+  B instance        id=1311a7e6-f248-45ce-829e-d94162509523 boots=1 ageMs=47625 sockets=1
+  B resumed         from=23 replaying=71 turnInFlight=true
+  B +35231ms  seq 798  done  stopReason=stop echoCalls=1 textLen=7884
+
+connection A       seq 1..23 (23 events, 20 text)
+connection B       seq 24..798 (775 events, 774 text)
+  of which replayed  71
+delivered seqs     798 total, strictly increasing: true
+DUPLICATED seqs    none
+MISSING seqs       none (expected 1..798)
+
+client reassembled 7884 chars (A 135 + B 7749)
+stored messages    7884 chars across 4 rows written this turn
+BYTE-FOR-BYTE      client === stored messages row: true
+done.text          7884 chars; === last assistant row: true
+
+server-side events 798 rows since seq 0, gapless: true
+stored deltas      7884 chars; === client reassembled: true
+usage              {"input":776,"output":1471,"totalTokens":2247,"requests":2}
+```
+
+**Concluded:** T1.4's acceptance passes. 798 events across two connections, no
+duplicated seq and no missing seq, and the client's reassembled text is
+byte-identical to the `messages` row.
+
+The reassembly is a **naive concatenation in arrival order**, deliberately not
+deduplicated by `seq` — deduplicating in the checker would hide the exact defect
+the check exists to find.
+
+**And the honest part: this arm evicted nothing.** `instance.id` is
+`1311a7e6-…` on both connections and `boots` stayed at 1. The turn's awaited
+promise pinned the object across the disconnect, exactly as designed. Arm A
+demonstrates **resume across a dropped connection** and makes **no hibernation
+claim**. The harness prints that conclusion itself rather than leaving it to be
+inferred.
+
+---
+
+### ARM B — eviction on an open socket, and a turn on the woken instance
+
+**Ran:** `bun scripts/resume-demo.ts … feat008-armA --arm b --anchor hibernation-anchor-20260730162929 --waits 10,20,40,80,160,320`
+
+**Got:**
+
+```
+  C attached        lastEventSeq=798
+  C instance        id=24dd046a-9d52-47b2-9eec-b92e3d70bff4 boots=2 ageMs=193 sockets=1
+
+  idle(s)  instance id                            boots  ageMs  sockets  verdict
+       10  0d2834a3-61f4-4be1-83e4-80720ae978c7      3      0        1  WOKEN — new instance
+
+EVICTION OBSERVED after 10s idle on an open socket.
+  before   id=24dd046a-9d52-47b2-9eec-b92e3d70bff4 boots=2 ageMs=193 sockets=1
+  after    id=0d2834a3-61f4-4be1-83e4-80720ae978c7 boots=3 ageMs=0   sockets=1
+
+  running a turn on the woken instance, same socket:
+  answer            "The exact text echoed earlier in this thread was hibernation-anchor-20260730162929."
+  echoCalls         1
+  contains anchor   true
+  usage             {"input":1894,"output":22,"totalTokens":1916,"requests":1}
+```
+
+**Concluded:** this is the hibernation claim, and it is the strong form of it —
+**the same TCP connection, opened before the eviction and still open after it.**
+A new object (`boots` 2→3, `ageMs` 0) received a frame on a socket its
+predecessor accepted, and `sockets=1` says the runtime handed it that
+connection rather than anything reconnecting.
+
+The turn afterwards is the corroboration that the wake is *usable*, not just
+observable: the woken instance had no conversation in memory and recovered
+`hibernation-anchor-20260730162929` — a string that exists only in rows written
+before the eviction — plus `echoCalls: 1` from a `meta` row.
+
+---
+
+### ARM C — the two halves in the order that tests the claim
+
+Arm A proved resume against an instance that never left. Arm B proved the
+instance leaves. Arm C runs them in the only order that tests what the feature
+actually asserts: evict first, *then* resume.
+
+**Ran:** `bun scripts/resume-demo.ts … feat008-armA --arm c --idle 25`
+
+**Got:**
+
+```
+  going quiet for 25s — no socket, no HTTP, nothing touching this thread
+  D attached        lastEventSeq=812
+  D instance        id=34b62306-47fa-4789-8f1a-9b9be03eaf2d boots=5 ageMs=0 sockets=1
+  D resumed         from=0 replaying=812 turnInFlight=false
+
+replayed events    812 of 812 promised
+seq 1..812, contiguous with no repeats: true
+replayed text      7967 chars
+stored messages    7967 chars across 6 rows
+BYTE-FOR-BYTE      replay === stored assistant messages: true
+```
+
+**Concluded:** an instance that was **0 ms old** replayed **812 events** it had
+never produced, byte-identical to the stored transcript. Its memory was new, so
+every byte came out of the `events` table. This is what makes "the stream is the
+table, not the connection" a demonstrated property rather than a description of
+the code.
+
+---
+
+### Design notes worth keeping
+
+**`serializeAttachment` holds one bit, and it closes a real hole.** A socket is
+in `ctx.getWebSockets()` from the instant the upgrade completes, so without a
+per-connection `live` flag a client that reconnects mid-turn would start
+receiving *live* events before being sent the ones it *missed*, and would render
+them out of order and then again on replay. Sockets are attached-but-not-live
+until their replay finishes. It goes through `serializeAttachment` rather than a
+`Map` on the instance precisely because the DO can be evicted between the
+upgrade and the resume frame.
+
+**The replay handler is synchronous, and that is the correctness argument.**
+There is no `await` between reading `eventsSince(lastSeq)` and marking the
+socket live, so no broadcast can interleave: the runtime cannot run another
+continuation inside a synchronous block. Nothing is sent twice because the
+socket went live during its own replay, and nothing is dropped in the seam
+between the read and the join.
+
+**A cursor ahead of the log is refused, not clamped.** Verified against the
+deployed Worker:
+
+```
+{"type":"resume","lastSeq":99}   -> rejected: cannot resume from seq 99: this thread's log ends at 0
+{"type":"resume","lastSeq":-1}   -> rejected: `lastSeq` must not be negative
+{"type":"resume","lastSeq":"3"}  -> rejected: `lastSeq` must be an integer
+{"type":"resume"}                -> rejected: `lastSeq` must be an integer
+{"type":"replay","lastSeq":0}    -> rejected: unknown frame type "replay"; expected "prompt" or "resume"
+```
+
+Clamping a too-far cursor would look to the client like a successful resume onto
+a stream it is not synchronised with. `"3"` and `7.5` both satisfy SQLite's
+`WHERE seq > ?` and would replay something almost right, which is worse than
+replaying nothing.
+
+**`turnInFlight` was left in instance memory, as feat-007 intended.** After a
+wake it reads `false`, which is the truth — the turn it was guarding died with
+the instance that was running it. It is now also reported to the client on
+`resumed`, so a client whose transcript ends without a `done` is told the turn
+was cut off instead of waiting for tokens that are never coming.
+
+**Deploys are still not atomic.** Immediately after `wrangler deploy`, a
+12-connection probe found **8/12** upgrades served by the new version and
+**4/12** by the old (`attached` frames with and without the `instance` field).
+45 s later it was 12/12. The acceptance runs above were taken only after that
+check came back clean — the same non-atomic behaviour already recorded for
+secrets and for `e8b840c`.
+
+**Feature spend:** 6 410 tokens over 3 turns / 5 provider requests, summed from
+stored `done` events (2 247 + 1 916 + 2 247 for the canonical re-run). The
+eviction measurements cost **zero model tokens** — `scripts/eviction-probe.ts`
+never prompts.
+
+---
+
+### What feat-008 does NOT establish
+
+- **No mechanism for the 10 s threshold.** Measured, not explained, and not a
+  platform guarantee. See the caveat above.
+- **A turn interrupted by an eviction is lost, not resumed.** If the object
+  dies mid-turn the provider stream dies with it; the client is told
+  (`turnInFlight:false` with no `done`) and nothing restarts it. Re-running a
+  turn that already spent tokens and wrote rows is a different feature and was
+  not built.
+- **One socket per test, one thread, no load.** Fan-out under hibernation —
+  several sockets on one thread, evicted and woken together — is untested.
+- **Replay is unbounded below 10 000 events** (`eventsSince`'s limit). A client
+  resuming from 0 on a long thread gets the whole thread. No pagination, and no
+  measurement of what a large replay costs.
+- **Local `wrangler dev` was not used for any of this.** Per the feat-005
+  finding, local workerd coalesces the provider stream, so there is nothing to
+  cut in half. Local runs were used to verify the protocol's shape only.
+
+### Reproduction — all three arms in one run, on a fresh thread
+
+The arms above were taken separately. This is the same three checks in one
+process on thread `feat008-full`, which is the run to re-execute rather than
+trust.
+
+**Ran:** `bun scripts/resume-demo.ts … feat008-full --arm both --cut-after 20 --waits 15 --idle 25`
+
+**Got:**
+
+```
+ARM A   A instance  id=d874b030-… boots=1 ageMs=1347  sockets=1
+        cut at seq 23 after 20 deltas, no close frame; 3s with nobody attached
+        B attached  lastEventSeq=80   (the turn advanced 57 events with no client)
+        B instance  id=d874b030-… boots=1 ageMs=10747 sockets=1   <- SAME OBJECT
+        B resumed   from=23 replaying=66 turnInFlight=true
+        connection A seq 1..23 (20 text) | connection B seq 24..724 (700 text)
+        delivered 724, strictly increasing: true
+        DUPLICATED seqs  none
+        MISSING seqs     none (expected 1..724)
+        client reassembled 6935 chars (A 129 + B 6806)
+        stored messages    6935 chars across 4 rows
+        BYTE-FOR-BYTE      client === stored messages row: true
+        server-side 724 rows, gapless: true; stored deltas === client: true
+        -> RESUME, NOT HIBERNATION. Same instance id, boots still 1.
+
+ARM B   C instance  id=d874b030-… boots=1 ageMs=50442 sockets=1
+        15s idle ->  baf17a21-… boots=2 ageMs=0 sockets=1   WOKEN
+        turn on the woken instance, same socket:
+          "The exact text I echoed earlier in this thread was
+           hibernation-anchor-20260730163754."     echoCalls=1
+
+ARM C   25s quiet, then a fresh socket:
+        D instance  id=3e6c04ce-… boots=3 ageMs=0 sockets=1
+        D resumed   from=0 replaying=738
+        738 of 738 replayed, seq 1..738 contiguous with no repeats
+        replay 7020 chars === stored assistant messages 7020 chars: true
+
+SUMMARY  arm A PASS | arm B eviction YES | arm C PASS
+```
+
+**Concluded:** all three reproduce on a clean thread in a single process, and
+arm A's negative result reproduces too — the mid-stream disconnect evicted
+nothing, on this run as on the first.
