@@ -5,16 +5,23 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0 is complete.** Its blocker (Worker Loaders needing
-  Workers Paid) was bought out; feat-003's gate passes on the deployed URL. M1 is
-  half done — the agent loop runs inside the DO (feat-005), and the conversation
-  now persists in the DO's SQLite and survives a restart (feat-006). The
-  measurement that gated feat-007/feat-008 was taken and came back favourable.
-  **Next is feat-007** (WebSocket streaming), then feat-008 (the demo shot).
+- **Current status:** **M0 is complete** and **M1 is three-quarters done.** The
+  agent loop runs inside the DO (feat-005), the conversation persists in the DO's
+  SQLite and survives a restart (feat-006), and tokens now stream over a
+  WebSocket and render incrementally in a bare HTML client against the deployed
+  Worker (feat-007). **Next is feat-008** — hibernation and resume, the demo
+  shot, and the last piece of M1.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
-  version `e1bfa0b8-a98c-49d1-9114-fe0072986f93`. Every route except `/health`
-  needs `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`).
+  version `4c4f3d70-e077-411a-9a73-b59458bc1de0`. Every route except `/health`
+  needs `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on
+  the `/ws` upgrade only, the same secret as an offered subprotocol
+  `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
+- ⚠️ **`AGENT_SHARED_SECRET` was printed into a session transcript on
+  2026-07-30** (session 5, to paste into the browser client). It has **not** been
+  rotated. Rotate it — `wrangler secret put AGENT_SHARED_SECRET` plus `.dev.vars`
+  — if that transcript is shared anywhere. Same class of slip as the session-2
+  z.ai key exposure, which was rotated.
 
 ## Where things stand
 
@@ -26,7 +33,8 @@
 | feat-004 R2 reachability | not-started | **now possible** — account is paid |
 | feat-005 Agent loop in the DO | **done** | streamed turn + tool round-trip, proved locally and deployed |
 | feat-006 Transcript + event schema | **done** | history survives a `wrangler dev` restart; turn 2 carries context |
-| feat-007 WebSocket streaming | not-started | **next** — design holds, streaming risk resolved |
+| feat-007 WebSocket streaming | **done** | 85 tokens rendered one at a time in a bare HTML client, deployed |
+| feat-008 Hibernation + resume | not-started | **next** — the demo shot |
 | feat-009 SQLite row ceiling | not-started | **now possible** — account is paid |
 
 ## feat-003: the gate is cleared
@@ -93,6 +101,121 @@ finding. Chase it if it reappears.
 | Negative control | identical prompt, fresh thread | *"This is our first interaction."* |
 | One transaction per write | `ts` of paired rows read back out of the tables | `start`+user equal; `tool_result`+toolResult equal |
 | Transaction rolls back | `bun:sqlite`-backed unit test, event fails to serialize | neither the message row nor the event lands |
+
+## feat-007 — what was built
+
+`POST /thread/:id/chat` is **removed**. `WebSocket /thread/:id/ws` is the only
+turn transport. The `WireEvent` vocabulary, the single `commit()` write path and
+the persist-before-emit rule crossed over **unchanged** — the swap touched the
+transport only, which is what `src/wire.ts` was written for back in feat-005.
+
+- `src/socket.ts` — `parseClientMessage`, pure and unit-tested. Client frames are
+  `{type:"prompt", prompt, model?}`. Binary frames are refused rather than
+  decoded; the protocol is UTF-8 JSON both ways.
+- `src/wire.ts` — `SocketEvent` is a **separate union** from `WireEvent`:
+  `attached` (once per connection, reporting `lastEventSeq`) and `rejected`.
+  **They carry no `seq` and are never stored.** `seq` belongs only to rows in the
+  `events` table; anything else carrying one would be a second numbering that
+  feat-008's resuming client could not distinguish from the cursor.
+- `src/agent-thread.ts` — `fetch` now only accepts the upgrade; `runTurn` is the
+  old turn body with `broadcast()` in place of the stream writer.
+- `public/client.html` — the bare client. One file, no build, no framework, no
+  dependency. Open it from the filesystem; `file://` works because a WebSocket
+  upgrade is not subject to the same-origin policy (`Origin: null`).
+- `scripts/ws-client.ts` and `scripts/raw-ws.ts` — headless clients. See the
+  Bun warning below for why there are two.
+
+### The auth collision, and how it was resolved
+
+Commit `e8b840c` gated every route except `/health` behind `x-agent-secret`. A
+browser `WebSocket` takes `(url, protocols)` and nothing else — there is no
+`headers` option — so page JavaScript **cannot** send that header, and this
+feature's acceptance check is a bare HTML client.
+
+**The secret rides as a second offered subprotocol,**
+`agent-secret.<base64url(secret)>`, next to the plain label `agent-stream`.
+
+- Rejected `?secret=`: URLs land in Cloudflare request logs, browser history and
+  referrers, and this secret has no expiry.
+- Rejected a short-lived ticket: the page still needs the shared secret in
+  browser memory to mint one, so exposure is unchanged. That is the right answer
+  when a *separate trusted backend* mints it. There isn't one, and auth is out of
+  scope per AGENTS.md.
+- `Sec-WebSocket-Protocol` is a real request header with the same exposure
+  profile `x-agent-secret` already has: inside TLS, absent from URLs.
+
+**The gate was not weakened and not dropped.** Same secret, same `checkAuth`,
+same fail-closed behaviour, still enforced in the Worker before the DO is
+reached. The subprotocol fallback is scoped to the `ws` action only. The server
+selects and echoes only `agent-stream`, so the 101 never mirrors the credential.
+base64url because subprotocol values must be RFC 7230 tokens — the gate must not
+depend on how the deployed secret happens to be spelled.
+
+**Known wart, stated not hidden:** the WebSocket API does not expose a failed
+upgrade's HTTP status to page script, so a 401 from the gate is
+indistinguishable in the client from an unreachable host. The client says
+exactly that rather than guessing.
+
+### Built for feat-008, and the two things NOT to unpick
+
+1. **`ctx.acceptWebSocket`, not `server.accept()`.** The latter would force a
+   `Set<WebSocket>` instance field — precisely the state that dies on eviction.
+   Fan-out already comes from `ctx.getWebSockets()`. There is no in-memory socket
+   registry, by design.
+2. **`turnInFlight` is in instance memory on purpose.** A running turn is an
+   awaited promise inside `webSocketMessage`, which pins the instance for its
+   duration, so within the lifetime the flag describes it cannot be lost — and if
+   the instance dies, losing it is *correct*. A lock persisted in SQLite would
+   survive as a lock nothing ever releases. Read the comment before changing it.
+
+**No hibernation claim is made.** Nothing was evicted and woken; there is no
+`serializeAttachment`, no auto-response, and no resume protocol. A client that
+reconnects mid-turn rejoins live and misses the gap. That is feat-008's job and
+feat-007 deliberately did not pre-claim it.
+
+### ✅ Acceptance — deployed, in a browser
+
+```
+done — 85 text deltas in 83 distinct arrival milliseconds, first delta +4186ms,
+last +9825ms, span 5639ms.
+rendered 815 chars; done.text is 815 chars; identical: true
+usage: 823 tokens over 2 provider requests
+```
+
+Corroborated out of the DO's own tables, independently of what the page said:
+89 event rows, seq `1→89` **gapless**, 85 `text` rows reassembling byte-identical
+to `done.text`, 4 message rows.
+
+**The number worth keeping:** the DO committed those 85 deltas at **82 distinct
+millisecond timestamps**; the browser received them at **83 distinct arrival
+milliseconds**. Two independently recorded clocks — one written into SQLite
+before sending, one from `performance.now()` in the page — agreeing to within one
+moment. That is what rules out the deltas having been produced or paced anywhere
+but the model stream.
+
+Gate, deployed: 20/20 `401` with no credential, 20/20 `401` with a wrong secret
+in the subprotocol, 10/10 `404` on the removed `/chat` **with** the right secret,
+5/5 `200` on `/health`.
+
+Fan-out: two sockets on one thread, B never prompted and received the identical
+37-event stream; B's mid-turn prompt was `rejected`, not queued.
+
+**Feature spend:** 4 270 tokens over 6 turns / 12 provider requests, summed from
+stored `done` events rather than estimated.
+
+### ⚠️ Bun's WebSocket client cannot exercise the subprotocol path
+
+Bun 1.2.15's `new WebSocket(url, protocols)` closes with **1002** against workerd
+whenever it offers *any* subprotocol — with or without the secret, whether or not
+the server selects one. It opens fine against a Bun server.
+
+**Not assumed to be Bun's fault — located.** `scripts/raw-ws.ts` builds the
+byte-identical browser handshake on a raw TCP socket with no WebSocket library
+in the path, and gets a conforming 101 with `Sec-WebSocket-Protocol:
+agent-stream` and a normal stream. So the server is correct and the client is
+not. Use `scripts/ws-client.ts --auth header` for quick checks and
+`scripts/raw-ws.ts` when the subprotocol path is what you need to exercise. The
+mechanism inside Bun was **not** investigated and is not claimed.
 
 ## feat-006 — what was built
 
@@ -337,24 +460,39 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 
 ## Recommended Next Step
 
-**feat-007 — WebSocket token streaming.** Replace the POST transport with a
-WebSocket; tokens render incrementally in a bare HTML client.
+**feat-008 — hibernation and resumable streams. This is the demo shot; record
+it.**
 
-Most of the plumbing already exists from feat-006 and should not be rebuilt:
+Acceptance (T1.4): start a long turn, close the tab mid-stream, reopen. The full
+response is present with **no duplicated and no missing tokens**, verified by
+comparing the reassembled client text against the stored `messages` row byte for
+byte.
 
-1. `Transcript.append` persists an event and hands back its `seq` **before** the
-   event goes out, and `AgentThread.eventsSince(seq)` is the replay query. The
-   `commit(...)` helper inside `AgentThread.fetch` is the piece to point at a
-   socket instead of a `TransformStream`.
-2. Every NDJSON line already carries `seq`, so the client can track `lastSeq`
-   from day one — that is what feat-008 resumes from.
-3. **The ~16 KB SSE measurement is already taken and resolved in feat-005's
-   favour.** Do not re-take it and do not re-litigate feat-007's design: tokens
-   really do trickle from a deployed Worker.
-4. **Verify streaming deployed, not locally.** Local `wrangler dev` makes a
-   correct incremental stream look batched. This is the one carried-forward
-   process trap.
+What feat-007 already left in place, and should not be rebuilt:
+
+1. **`ctx.acceptWebSocket` is already the accept path** and fan-out already comes
+   from `ctx.getWebSockets()`. There is no in-memory socket registry to remove.
+2. **`/thread/:id/events?since=<seq>` already answers the replay query** —
+   verified returning exactly seq 61..86 on a finished thread.
+3. **Every frame already carries `seq`**, and `attached` already reports
+   `lastEventSeq`, so the client can track its cursor from the first connection.
+   `public/client.html` already does.
+4. **`turnInFlight` is deliberately in instance memory.** Read the comment in
+   `src/agent-thread.ts` before touching it.
+
+What is genuinely missing: a `{type:"resume", lastSeq}` client frame, the
+replay-then-go-live handover, `serializeAttachment` if per-connection state is
+ever needed, and **an actual eviction test**. feat-007 proved none of this and
+claimed none of it.
+
+Two traps carried forward:
+
+- **Verify deployed, not locally.** feat-007 measured 5 deltas / 3 distinct
+  arrival moments locally against 85 / 83 deployed, same code, same day.
+- **Deploys are not atomic** — roughly a 3-minute window where the previous
+  version still serves a share of traffic, even with `deployments list` reporting
+  100%. feat-008 will deploy repeatedly.
 
 Also still open and independent of M1: feat-004 (R2 round-trip) and feat-009
-(the SQLite row ceiling, which is a `[MEASUREMENT]` and should be taken against a
+(the SQLite row ceiling, a `[MEASUREMENT]` that should be taken against a
 deployed DO).

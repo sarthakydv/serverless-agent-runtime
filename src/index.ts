@@ -1,4 +1,4 @@
-import { AUTH_HEADER, checkAuth } from "./auth";
+import { AUTH_HEADER, checkAuth, secretFromSubprotocols } from "./auth";
 import type { Env } from "./env";
 import { parseRoute } from "./routes";
 
@@ -22,10 +22,20 @@ export default {
     // else is gated — see src/auth.ts for why, and note that `checkAuth` fails
     // closed if the secret is not configured.
     if (route.kind !== "health") {
-      const auth = checkAuth(
-        request.headers.get(AUTH_HEADER),
-        env.AGENT_SHARED_SECRET,
-      );
+      // The secret normally rides in `x-agent-secret`. On the WebSocket upgrade
+      // only, it may instead ride in `Sec-WebSocket-Protocol`, because a browser
+      // WebSocket cannot set a custom header and this feature's acceptance check
+      // is a bare HTML client. See src/auth.ts for why that envelope and not a
+      // query parameter. The fallback is scoped to the `ws` action so the
+      // credential cannot be moved onto a plain HTTP request that had a header
+      // available all along.
+      const presented =
+        request.headers.get(AUTH_HEADER) ??
+        (route.kind === "thread" && route.action === "ws"
+          ? secretFromSubprotocols(request.headers.get("sec-websocket-protocol"))
+          : null);
+
+      const auth = checkAuth(presented, env.AGENT_SHARED_SECRET);
       if (!auth.ok) {
         return json({ error: auth.error }, auth.status);
       }
@@ -40,12 +50,15 @@ export default {
           env.AGENT_THREAD.idFromName(route.threadId),
         );
 
-        // The agent turn streams, so it goes to the DO's fetch handler rather
-        // than an RPC method — the response body is still being written when
-        // the Response is returned.
-        if (route.action === "chat") {
-          if (request.method !== "POST") {
-            return json({ error: "chat requires POST" }, 405);
+        // The agent turn runs over a WebSocket, so it goes to the DO's fetch
+        // handler rather than an RPC method: the DO has to be the peer that
+        // holds the socket, and the 101 has to carry the server end back out.
+        if (route.action === "ws") {
+          if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+            return json(
+              { error: "this route requires an `Upgrade: websocket` request" },
+              426,
+            );
           }
           return stub.fetch(request);
         }
@@ -95,7 +108,7 @@ export default {
               "/health",
               "/thread/:id/(bump|count|spike|history)",
               "/thread/:id/events?since=<seq>",
-              "POST /thread/:id/chat",
+              "WebSocket /thread/:id/ws",
             ],
           },
           404,

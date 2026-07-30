@@ -103,6 +103,45 @@ This is also what makes hibernation safe. The DO can be evicted from memory
 between tokens; the WebSocket survives via the Hibernation API and the event
 log survives in SQLite, so waking up is just resuming the cursor.
 
+## Transport
+
+`WebSocket /thread/:id/ws` is the only way to run a turn. `POST /chat` was the
+transport through feat-005 and feat-006 and was removed in feat-007; the
+`WireEvent` vocabulary, the single `commit()` write path, and the
+persist-before-emit rule crossed over unchanged.
+
+Client to server, one JSON object per text frame:
+
+```jsonc
+{ "type": "prompt", "prompt": "…", "model": "glm-4.7" }   // model optional
+```
+
+Server to client, one JSON object per text frame, in two disjoint families:
+
+- **Turn events** — the `WireEvent` union, each carrying the `seq` of its row in
+  the `events` table. Every one is committed before it is sent.
+- **Connection frames** — `attached` (once per connection, reporting
+  `lastEventSeq`) and `rejected` (the frame was refused before any turn began,
+  so nothing was written). **These carry no `seq` and are never stored.** A
+  frame that minted a number outside the `events` table would be a second
+  sequence, and a resuming client could not tell it from the cursor.
+
+Turns are serialized per thread: a prompt arriving while one is running is
+`rejected`, not queued. Events broadcast to every attached socket, enumerated
+from `ctx.getWebSockets()` rather than from a field on the instance — there is
+deliberately no in-memory socket registry to lose across an eviction.
+
+### Authenticating the upgrade
+
+Every route except `/health` is behind a shared secret in `x-agent-secret`. A
+browser `WebSocket` cannot set a custom header — `new WebSocket(url, protocols)`
+is the whole API — so on `/ws` only, the same secret may instead be presented as
+an offered subprotocol, `agent-secret.<base64url(secret)>`, next to the plain
+label `agent-stream`. The server selects and echoes only the plain label, so the
+handshake never mirrors the credential back. Same secret, same check, same
+fail-closed behaviour, still enforced in the Worker before the DO is reached.
+Rejected alternatives and their reasons are in `docs/DECISIONS.md`.
+
 ## Filesystem
 
 Files below the spillover threshold live in the `content` BLOB. Above it, the

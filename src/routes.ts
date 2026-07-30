@@ -10,11 +10,15 @@ export type Route =
 
 export type ThreadAction = (typeof THREAD_ACTIONS)[number];
 
+// `chat` (the NDJSON POST) was removed in feat-007 and replaced by `ws`, per
+// its brief: "replace the POST route with a WebSocket". Both transports carried
+// the identical `WireEvent` vocabulary, so keeping the POST would have meant
+// maintaining two paths to the same `commit()` through feat-008's resume work.
 const THREAD_ACTIONS = [
   "bump",
   "count",
   "spike",
-  "chat",
+  "ws",
   "history",
   "events",
 ] as const;
@@ -30,7 +34,7 @@ export function parseRoute(pathname: string): Route {
     return { kind: "health" };
   }
 
-  // /thread/:id/(bump|count|spike|chat)
+  // /thread/:id/(bump|count|spike|ws|history|events)
   if (parts.length === 3 && parts[0] === "thread") {
     const threadId = parts[1]!;
     const action = parts[2]!;

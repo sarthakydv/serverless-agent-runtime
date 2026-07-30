@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { DEFAULT_MODEL_ID, resolveModel, ZAI_BASE_URL } from "../src/model";
 import { streamFn } from "../src/stream";
 import { createEchoTool } from "../src/tools/echo";
-import { encodeWireEvent } from "../src/wire";
+import { encodeFrame } from "../src/wire";
 
 describe("resolveModel", () => {
   test("defaults, and every model targets z.ai's completions endpoint", () => {
@@ -61,10 +61,25 @@ describe("streamFn", () => {
   });
 });
 
-describe("encodeWireEvent", () => {
-  test("one JSON object per line", () => {
-    expect(encodeWireEvent({ type: "text", delta: "hi" })).toBe(
-      '{"type":"text","delta":"hi"}\n',
+describe("encodeFrame", () => {
+  test("one WebSocket frame is exactly one JSON object, no framing of our own", () => {
+    expect(encodeFrame({ type: "text", delta: "hi", seq: 4 })).toBe(
+      '{"type":"text","delta":"hi","seq":4}',
     );
+  });
+
+  test("a connection frame carries no seq", () => {
+    // `seq` is the resume cursor and belongs only to rows in the `events`
+    // table. A socket frame reports where the log ends; it never mints a
+    // number of its own, or feat-008 would be replaying against two sequences.
+    const frame = JSON.parse(
+      encodeFrame({ type: "attached", thread: "alpha", lastEventSeq: 17 }),
+    );
+    expect(frame).toEqual({
+      type: "attached",
+      thread: "alpha",
+      lastEventSeq: 17,
+    });
+    expect(frame).not.toHaveProperty("seq");
   });
 });

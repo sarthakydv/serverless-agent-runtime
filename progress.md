@@ -2,9 +2,9 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-30 (session 4)
-**Active Feature:** none — feat-006 closed
-**Next Feature:** feat-007 — WebSocket token streaming
+**Last Updated:** 2026-07-30 (session 5)
+**Active Feature:** none — feat-007 closed
+**Next Feature:** feat-008 — hibernation and resumable streams (the demo shot)
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -55,6 +55,18 @@
       feat-008's cursor) is documented rather than hidden, with a read-side
       repair for torn turns. `usage` now rides on the `done` event.
 
+- [x] **feat-007** — WebSocket token streaming. `POST /chat` is gone;
+      `WebSocket /thread/:id/ws` replaces it. **Acceptance passed against the
+      deployed Worker:** 85 tokens rendered one at a time in `public/client.html`
+      (one file, no build, no framework), 83 distinct arrival milliseconds over
+      5.6 s, reassembling byte-identical to the stored `done.text`. The DO
+      committed those same 85 deltas at 82 distinct timestamps — two independent
+      clocks agreeing to within one moment. The browser-vs-header auth collision
+      was resolved by carrying the secret in `Sec-WebSocket-Protocol`; the gate
+      was not weakened and not dropped. `ctx.acceptWebSocket` was chosen over
+      `server.accept()` so no socket registry lives in instance memory, but **no
+      hibernation claim is made** — that is feat-008.
+
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
       with this project is Dynamic Workers (1,000 unique/mo included, then
@@ -64,24 +76,29 @@
 
 ### What's In Progress
 
-- Nothing. feat-006 closed; no feature is `in-progress`. **feat-007 has not been
-  started** — this session was scoped to feat-006 and nothing else.
+- Nothing. feat-007 closed; no feature is `in-progress`. **feat-008 has not been
+  started** — this session was scoped to feat-007 and nothing else.
 
 ### What's Next
 
-1. **feat-007** — WebSocket token streaming. The seam is already in place:
-   `Transcript.append` persists an event and returns its `seq` before the event
-   is emitted, and `/thread/:id/events?since=<seq>` is the replay query. What
-   feat-007 has to do is swap the NDJSON transport for a WebSocket and render
-   incrementally in a bare HTML client. **The streaming risk is resolved in
-   feat-005's favour** — the deployed SSE measurement is taken, tokens really do
-   trickle, feat-007's design holds and should not be re-litigated.
-2. **Verify streaming behaviour deployed, not locally.** Local `wrangler dev`
-   makes a correct incremental stream look batched, so it will read as a
-   feat-007 bug that is not there. (feat-006's own acceptance was necessarily
-   local — a process restart is — but it does not depend on arrival timing.)
-3. Then feat-008: hibernation and resume. The demo shot.
-4. feat-004 (R2) and feat-009 (SQLite ceiling) remain unblocked — the account is
+1. **feat-008 — hibernation and resumable streams. The demo shot.** Most of what
+   it needs already exists and was exercised in feat-007:
+   - `ctx.acceptWebSocket` is already the accept path, and fan-out already comes
+     from `ctx.getWebSockets()`, so **there is no in-memory socket registry to
+     unpick.** The only instance state is a `turnInFlight` boolean, deliberately
+     so — read the note on it in `src/agent-thread.ts` before changing it.
+   - `/thread/:id/events?since=<seq>` already answers the replay query
+     correctly — verified returning exactly seq 61..86 on a finished thread.
+   - Every frame the client sees already carries `seq`, and `attached` already
+     reports `lastEventSeq`, so a client can track its cursor today.
+   What is genuinely missing: a `{type:"resume", lastSeq}` client frame, the
+   replay-then-go-live handover, `serializeAttachment` if per-connection state
+   is ever needed, and **an actual eviction test** — feat-007 proved none of
+   this and deliberately claimed none of it.
+2. **Verify deployed, not locally.** Unchanged and still the one process trap.
+   Local `wrangler dev` batches: feat-007 measured 5 deltas / 3 distinct arrival
+   moments locally against 85 / 83 deployed, same code, same day.
+3. feat-004 (R2) and feat-009 (SQLite ceiling) remain unblocked — the account is
    paid, so both of their "needs a plan" objections are gone.
 
 ## Blockers / Risks

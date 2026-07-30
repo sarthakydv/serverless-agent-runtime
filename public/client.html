@@ -1,0 +1,356 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>serverless-agent-runtime — token stream</title>
+<!--
+  The bare HTML client from feat-007's acceptance check.
+
+  Bare on purpose: one file, no build step, no framework, no dependency. Open it
+  from the filesystem — `open public/client.html` — and it talks to the deployed
+  Worker directly. A WebSocket handshake is not subject to the same-origin
+  policy, so a `file://` page can open one against `wss://…` without any CORS
+  arrangement; the server just sees `Origin: null`.
+
+  ⚠️ Point it at the DEPLOYED url, not `wrangler dev`. Local workerd coalesces
+  the provider's SSE body into ~16 KB blocks, so a correct incremental stream
+  renders locally as one burst. Measured, twice, and written up in
+  docs/DECISIONS.md. This is not a bug in this page.
+
+  The secret goes in `Sec-WebSocket-Protocol`, base64url-encoded, because
+  `new WebSocket(url, protocols)` is the only handle page JavaScript has on the
+  upgrade request's headers — there is no `headers` option. See src/auth.ts for
+  why that and not `?secret=`.
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --line: color-mix(in srgb, currentColor 18%, transparent);
+    --dim: color-mix(in srgb, currentColor 55%, transparent);
+  }
+  body {
+    font: 14px/1.55 ui-sans-serif, system-ui, sans-serif;
+    margin: 0;
+    padding: 1.25rem;
+    max-width: 60rem;
+  }
+  h1 {
+    font-size: 1rem;
+    margin: 0 0 0.75rem;
+  }
+  h1 small { font-weight: 400; color: var(--dim); }
+  fieldset {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.75rem;
+    margin: 0 0 0.75rem;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.4rem 0.6rem;
+    align-items: center;
+  }
+  legend { color: var(--dim); padding: 0 0.35rem; }
+  label { justify-self: end; color: var(--dim); }
+  input, textarea, button, select {
+    font: inherit;
+    padding: 0.35rem 0.5rem;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  button { width: auto; cursor: pointer; }
+  .row { display: flex; gap: 0.5rem; align-items: center; }
+  #status { font-variant-numeric: tabular-nums; color: var(--dim); }
+  #status.live { color: #0a0; }
+  #status.bad { color: #c00; }
+  section { margin-bottom: 1rem; }
+  h2 {
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--dim);
+    margin: 0 0 0.35rem;
+  }
+  #answer {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.75rem;
+    min-height: 5rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  /* The cursor is the only animation on the page, and it is not pretending to
+     be tokens: it blinks on a timer, the text does not. */
+  #answer.streaming::after {
+    content: "▍";
+    animation: blink 1s steps(2) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+  #log, #evidence {
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.6rem;
+    height: 15rem;
+    overflow: auto;
+    white-space: pre;
+    background: transparent;
+    color: inherit;
+    resize: vertical;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  #summary {
+    font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap;
+    color: var(--dim);
+    margin-top: 0.4rem;
+  }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  @media (max-width: 50rem) { .cols { grid-template-columns: 1fr; } }
+</style>
+
+<h1>
+  serverless-agent-runtime
+  <small>— feat-007 · tokens over a WebSocket, straight from the Durable Object</small>
+</h1>
+
+<fieldset>
+  <legend>connection</legend>
+  <label for="base">worker</label>
+  <input id="base" value="wss://serverless-agent-runtime.saarthak-yadav.workers.dev" />
+  <label for="thread">thread</label>
+  <input id="thread" value="feat007-browser" />
+  <label for="secret">secret</label>
+  <input id="secret" type="password" placeholder="AGENT_SHARED_SECRET" />
+  <label for="model">model</label>
+  <select id="model">
+    <option value="">(default — glm-4.7)</option>
+    <option>glm-4.5-air</option>
+    <option>glm-4.7</option>
+    <option>glm-5.2</option>
+  </select>
+  <span></span>
+  <span class="row">
+    <button id="connect">connect</button>
+    <button id="disconnect" disabled>disconnect</button>
+    <span id="status">idle</span>
+  </span>
+</fieldset>
+
+<fieldset>
+  <legend>prompt</legend>
+  <label for="prompt">text</label>
+  <textarea id="prompt" rows="2">Use the echo tool to echo exactly: ws-token-stream. Then, in one paragraph of at least 120 words, explain what a Durable Object is and why its SQLite database makes a WebSocket stream resumable.</textarea>
+  <span></span>
+  <span class="row"><button id="send" disabled>send</button></span>
+</fieldset>
+
+<section>
+  <h2>answer — appended one delta at a time, never rewritten</h2>
+  <div id="answer"></div>
+  <div id="summary">no turn yet</div>
+</section>
+
+<div class="cols">
+  <section>
+    <h2>frames, as they arrive</h2>
+    <div id="log"></div>
+  </section>
+  <section>
+    <h2>evidence log (copyable)</h2>
+    <textarea id="evidence" readonly spellcheck="false"></textarea>
+  </section>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const els = {
+    base: $("base"), thread: $("thread"), secret: $("secret"), model: $("model"),
+    prompt: $("prompt"), status: $("status"), answer: $("answer"),
+    summary: $("summary"), log: $("log"), evidence: $("evidence"),
+    connect: $("connect"), disconnect: $("disconnect"), send: $("send"),
+  };
+
+  // The subprotocol values the server understands. Kept in step with
+  // src/auth.ts — WS_SUBPROTOCOL and WS_SECRET_PREFIX.
+  const SUBPROTOCOL = "agent-stream";
+  const SECRET_PREFIX = "agent-secret.";
+
+  // Subprotocol values must be RFC 7230 tokens, so `/` and `=` from a raw
+  // secret are not legal there. base64url is the encoding, not a disguise.
+  const base64url = (s) =>
+    btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+
+  let ws = null;
+  let turn = null;
+
+  function status(text, cls = "") {
+    els.status.textContent = text;
+    els.status.className = cls;
+  }
+
+  function line(text) {
+    const atBottom =
+      els.log.scrollHeight - els.log.scrollTop - els.log.clientHeight < 24;
+    els.log.textContent += text + "\n";
+    if (atBottom) els.log.scrollTop = els.log.scrollHeight;
+  }
+
+  function evidence(text) {
+    els.evidence.value += text + "\n";
+    els.evidence.scrollTop = els.evidence.scrollHeight;
+  }
+
+  function connect() {
+    const base = els.base.value.trim().replace(/\/+$/, "");
+    const thread = els.thread.value.trim();
+    const secret = els.secret.value;
+    if (!base || !thread || !secret) {
+      status("worker, thread and secret are all required", "bad");
+      return;
+    }
+
+    const url = `${base}/thread/${encodeURIComponent(thread)}/ws`;
+    status("connecting…");
+    line(`--- connecting to ${url}`);
+
+    // Two subprotocols: the plain label the server selects and echoes, and the
+    // one carrying the credential. The server never selects the second, so the
+    // 101 response does not mirror the secret back.
+    ws = new WebSocket(url, [SUBPROTOCOL, SECRET_PREFIX + base64url(secret)]);
+
+    ws.addEventListener("open", () => {
+      status("connected", "live");
+      line(`--- open (subprotocol: ${ws.protocol || "none selected"})`);
+      els.connect.disabled = true;
+      els.disconnect.disabled = false;
+      els.send.disabled = false;
+    });
+
+    ws.addEventListener("message", (e) => onFrame(e.data));
+
+    ws.addEventListener("close", (e) => {
+      status(`closed (${e.code})`, e.code === 1000 ? "" : "bad");
+      line(`--- close code=${e.code} reason=${JSON.stringify(e.reason)}`);
+      els.connect.disabled = false;
+      els.disconnect.disabled = true;
+      els.send.disabled = true;
+      els.answer.classList.remove("streaming");
+      ws = null;
+    });
+
+    // The browser deliberately hides the HTTP status of a failed upgrade from
+    // page script, so a 401 from the gate is indistinguishable here from an
+    // unreachable host. Say so rather than guess.
+    ws.addEventListener("error", () => {
+      status("connection failed", "bad");
+      line(
+        "--- error. The browser does not expose the upgrade's HTTP status to\n" +
+        "    page script, so this is either a wrong secret (401 from the gate)\n" +
+        "    or an unreachable worker. Check the secret first.",
+      );
+    });
+  }
+
+  function send() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    els.answer.textContent = "";
+    els.answer.classList.add("streaming");
+    els.log.textContent = "";
+    els.evidence.value = "";
+
+    turn = { t0: performance.now(), deltas: 0, arrivals: new Set(), first: null, last: null };
+
+    const frame = { type: "prompt", prompt: els.prompt.value };
+    if (els.model.value) frame.model = els.model.value;
+    ws.send(JSON.stringify(frame));
+
+    line(`--- sent ${JSON.stringify(frame)}`);
+    evidence(`# prompt sent at t0; every offset below is ms since t0`);
+    els.summary.textContent = "streaming…";
+  }
+
+  function onFrame(raw) {
+    const ms = turn ? Math.round(performance.now() - turn.t0) : 0;
+    let event;
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      line(`+${ms}ms  UNPARSEABLE ${raw}`);
+      return;
+    }
+
+    const seq = event.seq === undefined ? "  -" : String(event.seq).padStart(3);
+
+    if (event.type === "text") {
+      // The only place the answer is written, and it only ever appends. There
+      // is no timer and no buffer: one delta on the wire is one paint.
+      els.answer.append(event.delta);
+      turn.deltas++;
+      turn.arrivals.add(ms);
+      if (turn.first === null) turn.first = ms;
+      turn.last = ms;
+      line(`+${ms}ms  seq ${seq}  text      ${JSON.stringify(event.delta)}`);
+      evidence(`${ms}\t${event.seq}\ttext\t${event.delta.length}\t${els.answer.textContent.length}`);
+      els.summary.textContent =
+        `streaming — ${turn.deltas} deltas, ${turn.arrivals.size} distinct arrival ms, ` +
+        `${els.answer.textContent.length} chars rendered`;
+      return;
+    }
+
+    line(`+${ms}ms  seq ${seq}  ${event.type.padEnd(9)} ${summarize(event)}`);
+    evidence(`${ms}\t${event.seq ?? "-"}\t${event.type}\t-\t${els.answer.textContent.length}`);
+
+    if (event.type === "done") {
+      els.answer.classList.remove("streaming");
+      const span = turn.first === null ? 0 : turn.last - turn.first;
+      const u = event.usage ?? {};
+      els.summary.textContent =
+        `done — ${turn.deltas} text deltas in ${turn.arrivals.size} distinct arrival ` +
+        `milliseconds, first delta +${turn.first}ms, last +${turn.last}ms, span ${span}ms.\n` +
+        `rendered ${els.answer.textContent.length} chars; done.text is ` +
+        `${(event.text ?? "").length} chars; identical: ` +
+        `${els.answer.textContent === (event.text ?? "")}\n` +
+        `usage: ${u.totalTokens ?? "?"} tokens over ${u.requests ?? "?"} provider requests`;
+      evidence(
+        `# deltas=${turn.deltas} distinctArrivalMs=${turn.arrivals.size} ` +
+        `first=${turn.first} last=${turn.last} span=${span} ` +
+        `rendered=${els.answer.textContent.length} doneTextLen=${(event.text ?? "").length} ` +
+        `identical=${els.answer.textContent === (event.text ?? "")}`,
+      );
+    }
+  }
+
+  function summarize(event) {
+    switch (event.type) {
+      case "attached":
+        return `thread=${event.thread} lastEventSeq=${event.lastEventSeq}`;
+      case "rejected":
+        return event.message;
+      case "start":
+        return `model=${event.model} thread=${event.thread}`;
+      case "thinking":
+        return JSON.stringify(event.delta);
+      case "tool_call":
+        return `${event.toolName} ${JSON.stringify(event.args)}`;
+      case "tool_result":
+        return `${event.toolName} isError=${event.isError} ${JSON.stringify(event.result)}`;
+      case "done":
+        return `stopReason=${event.stopReason} echoCalls=${event.echoCalls} usage=${JSON.stringify(event.usage)}`;
+      case "error":
+        return event.message;
+      default:
+        return JSON.stringify(event);
+    }
+  }
+
+  els.connect.addEventListener("click", connect);
+  els.disconnect.addEventListener("click", () => ws && ws.close(1000, "user"));
+  els.send.addEventListener("click", send);
+  els.prompt.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") send();
+  });
+</script>

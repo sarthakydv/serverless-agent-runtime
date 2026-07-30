@@ -1,10 +1,12 @@
 /**
- * The newline-delimited JSON the chat route streams back.
+ * The events the turn produces. Every one of these is a row in the `events`
+ * table *before* it reaches a client, and each carries the `seq` that row was
+ * assigned.
  *
  * Deliberately a flat, small vocabulary rather than pi's full `AgentEvent`
- * union: feat-007 replaces this transport with a WebSocket and feat-006 stores
- * these as rows in the `events` table, so the shape has to survive both. One
- * JSON object per line, no framing beyond `\n`.
+ * union: it started life as newline-delimited JSON on `POST /chat`, and
+ * feat-007 moved it onto WebSocket frames without changing a field. That it
+ * survived the transport swap is the reason it was written this way.
  */
 export type WireEvent =
   | { type: "start"; model: string; thread: string }
@@ -100,6 +102,29 @@ export function addUsage(
  */
 export type StreamedEvent = WireEvent & { seq: number };
 
-export function encodeWireEvent(event: WireEvent | StreamedEvent): string {
-  return JSON.stringify(event) + "\n";
+/**
+ * Frames about the *connection* rather than about the turn. These are never
+ * stored and never numbered.
+ *
+ * They are a separate union on purpose. `seq` is the resume cursor, and
+ * feat-008 replays `WHERE seq > lastSeq` against the `events` table; anything
+ * that carried a `seq` without being a row in that table would be a second
+ * numbering, and a resuming client could not tell the two apart. So a socket
+ * frame reports the cursor (`lastEventSeq`, read from the events table) and
+ * never mints one.
+ *
+ * - `attached` — sent once per connection. `lastEventSeq` is where this thread's
+ *   log currently ends, which is the cursor a client that has seen nothing
+ *   should resume from.
+ * - `rejected` — the client's frame was refused *before* any turn began, so
+ *   nothing was written. A provider failure mid-turn is a stored `error` event
+ *   instead; the distinction is "did this leave a trace in the transcript".
+ */
+export type SocketEvent =
+  | { type: "attached"; thread: string; lastEventSeq: number }
+  | { type: "rejected"; message: string };
+
+/** One WebSocket text frame: exactly one JSON object, no framing of our own. */
+export function encodeFrame(event: StreamedEvent | SocketEvent): string {
+  return JSON.stringify(event);
 }

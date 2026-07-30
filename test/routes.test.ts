@@ -22,10 +22,10 @@ describe("parseRoute", () => {
       threadId: "alpha",
       action: "spike",
     });
-    expect(parseRoute("/thread/alpha/chat")).toEqual({
+    expect(parseRoute("/thread/alpha/ws")).toEqual({
       kind: "thread",
       threadId: "alpha",
-      action: "chat",
+      action: "ws",
     });
     expect(parseRoute("/thread/alpha/history")).toEqual({
       kind: "thread",
@@ -51,5 +51,9 @@ describe("parseRoute", () => {
     expect(parseRoute("/")).toEqual({ kind: "not-found" });
     expect(parseRoute("/thread/alpha")).toEqual({ kind: "not-found" });
     expect(parseRoute("/thread/alpha/delete")).toEqual({ kind: "not-found" });
+  });
+
+  test("the POST chat route is gone — feat-007 replaced it with /ws", () => {
+    expect(parseRoute("/thread/alpha/chat")).toEqual({ kind: "not-found" });
   });
 });

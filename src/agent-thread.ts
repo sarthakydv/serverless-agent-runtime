@@ -1,9 +1,11 @@
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 import { DurableObject } from "cloudflare:workers";
+import { offersSubprotocol, WS_SUBPROTOCOL } from "./auth";
 import type { Env } from "./env";
 import { runSpike, type SpikeResult } from "./isolate";
 import { resolveModel } from "./model";
+import { parseClientMessage } from "./socket";
 import { streamFn } from "./stream";
 import { createEchoTool } from "./tools/echo";
 import {
@@ -15,7 +17,8 @@ import {
 import {
   addUsage,
   emptyTurnUsage,
-  encodeWireEvent,
+  encodeFrame,
+  type SocketEvent,
   type StreamedEvent,
   type TurnUsage,
   type WireEvent,
@@ -41,6 +44,25 @@ const SYSTEM_PROMPT = [
 export class AgentThread extends DurableObject<Env> {
   readonly tenantId: string;
   private readonly transcript: Transcript;
+
+  /**
+   * Whether a turn is running right now. **Deliberately the only piece of
+   * per-turn state held in instance memory, and deliberately not persisted.**
+   *
+   * A running turn is an awaited promise inside `webSocketMessage`, which pins
+   * this instance in memory for its whole duration — so within the lifetime the
+   * flag describes, the flag cannot be lost. And if the instance *does* die,
+   * losing the flag is the correct outcome: the turn it was guarding died with
+   * it, and a lock persisted in SQLite would survive as a lock nothing will ever
+   * release.
+   *
+   * Everything else a client needs is durable and instance-independent: the
+   * thread identity is the Durable Object's own id, and the stream is the
+   * `events` table. There is no socket set, no buffered text, and no cursor in
+   * memory here — `this.ctx.getWebSockets()` enumerates the live sockets from
+   * the runtime instead, which is what makes feat-008's eviction survivable.
+   */
+  private turnInFlight = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -88,59 +110,145 @@ export class AgentThread extends DurableObject<Env> {
   }
 
   /**
-   * Run one agent turn. The request body is `{ prompt, model? }`; the response
-   * is a stream of newline-delimited `WireEvent`s.
+   * Accept the WebSocket upgrade. This is the thread's only turn transport —
+   * `POST /chat` was removed in feat-007.
    *
-   * This is a `fetch` handler rather than an RPC method because the response
-   * body has to stream — the RPC surface returns a settled value, and the whole
-   * point of the check is that tokens arrive before the turn is over.
+   * A `fetch` handler rather than an RPC method because the Durable Object has
+   * to be the peer that owns the socket, and the server half of the pair only
+   * travels back out on a 101 response.
+   *
+   * **`ctx.acceptWebSocket`, not `server.accept()`.** The two differ in where
+   * the connection lives: `server.accept()` would oblige this class to keep its
+   * own `Set<WebSocket>` and its own listeners in instance memory — precisely
+   * the state that does not survive eviction — whereas the hibernatable accept
+   * hands socket ownership to the runtime and gives back
+   * `this.ctx.getWebSockets()` as the fan-out list. Choosing it now is a
+   * state-shape decision, so that feat-008 has nothing to unpick.
+   *
+   * **It is not a hibernation claim.** Nothing here has been evicted and woken.
+   * There is no `serializeAttachment`, no auto-response, and no resume
+   * protocol; a client that reconnects mid-turn currently rejoins the live
+   * stream and misses what it was disconnected for. Replaying
+   * `WHERE seq > lastSeq` and proving a real eviction is feat-008's check, and
+   * this feature does not pre-claim it.
    */
   override async fetch(request: Request): Promise<Response> {
-    let body: { prompt?: unknown; model?: unknown };
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return errorResponse(
+        "this route requires an `Upgrade: websocket` request",
+        426,
+      );
+    }
+
+    const [client, server] = Object.values(new WebSocketPair()) as [
+      WebSocket,
+      WebSocket,
+    ];
+    this.ctx.acceptWebSocket(server);
+
+    // Where this thread's log currently ends. A client records it as its
+    // starting cursor and advances it from the `seq` on every event after —
+    // which is all feat-008 needs it to have been doing.
+    this.sendTo(server, {
+      type: "attached",
+      thread: this.tenantId,
+      lastEventSeq: this.transcript.summary().lastEventSeq,
+    });
+
+    // Echo only the plain label, never the subprotocol that carried the secret:
+    // there is no reason for the handshake response to mirror a credential back
+    // across the wire.
+    const offered = request.headers.get("sec-websocket-protocol");
+    const headers = offersSubprotocol(offered)
+      ? { "sec-websocket-protocol": WS_SUBPROTOCOL }
+      : undefined;
+
+    return new Response(null, { status: 101, webSocket: client, headers });
+  }
+
+  /**
+   * One client frame. Awaited rather than detached: the pending promise is what
+   * keeps this instance alive for the length of the turn.
+   */
+  override async webSocketMessage(
+    ws: WebSocket,
+    message: string | ArrayBuffer,
+  ): Promise<void> {
+    const parsed = parseClientMessage(message);
+    if (!parsed.ok) {
+      this.sendTo(ws, { type: "rejected", message: parsed.error });
+      return;
+    }
+
+    // One turn at a time. A second prompt arriving mid-turn would interleave
+    // two agent loops over one transcript, and the `events` table would record
+    // an interleaving no client could untangle. Refused, not queued — the
+    // caller finds out rather than waiting on something it cannot see.
+    if (this.turnInFlight) {
+      this.sendTo(ws, {
+        type: "rejected",
+        message: "a turn is already running on this thread",
+      });
+      return;
+    }
+
+    this.turnInFlight = true;
     try {
-      body = (await request.json()) as typeof body;
-    } catch {
-      return errorResponse("body must be JSON", 400);
+      await this.runTurn(parsed.message.prompt, parsed.message.model, ws);
+    } finally {
+      this.turnInFlight = false;
     }
+  }
 
-    const prompt = body.prompt;
-    if (typeof prompt !== "string" || prompt.trim().length === 0) {
-      return errorResponse("`prompt` must be a non-empty string", 400);
-    }
-    if (body.model !== undefined && typeof body.model !== "string") {
-      return errorResponse("`model` must be a string", 400);
-    }
+  /** Complete the closing handshake from our side. */
+  override async webSocketClose(
+    ws: WebSocket,
+    code: number,
+    reason: string,
+  ): Promise<void> {
+    // 1006 is "abnormal closure" and is not a code a peer is allowed to send
+    // back; a tab that simply went away produces it.
+    ws.close(code === 1006 ? 1000 : code, reason);
+  }
 
+  override async webSocketError(_ws: WebSocket, error: unknown): Promise<void> {
+    console.error(`websocket error on thread ${this.tenantId}:`, error);
+  }
+
+  /**
+   * Run one agent turn, persisting every event and broadcasting it to whatever
+   * sockets are attached.
+   *
+   * `rejectedTo` is the socket that asked, used only for refusals that leave no
+   * trace in the transcript (bad model id, missing key). Once the turn starts,
+   * everything goes to every attached socket, because everything from that
+   * point on is a row in the `events` table and the table has no notion of who
+   * asked.
+   */
+  private async runTurn(
+    prompt: string,
+    modelId: string | undefined,
+    rejectedTo: WebSocket,
+  ): Promise<void> {
     // The key lives in the DO's env and nowhere else. It is read here, held in
     // a closure, and handed to the provider call. It is never written to
     // storage and never enters an isolate's scope.
     const apiKey = this.env.ZAI_API_KEY;
     if (!apiKey) {
-      return errorResponse("ZAI_API_KEY is not configured", 500);
+      this.sendTo(rejectedTo, {
+        type: "rejected",
+        message: "ZAI_API_KEY is not configured",
+      });
+      return;
     }
 
     let model;
     try {
-      model = resolveModel(body.model);
+      model = resolveModel(modelId);
     } catch (err) {
-      return errorResponse(messageOf(err), 400);
+      this.sendTo(rejectedTo, { type: "rejected", message: messageOf(err) });
+      return;
     }
-
-    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-    const writer = writable.getWriter();
-    const encoder = new TextEncoder();
-    let streamOpen = true;
-
-    const send = async (event: StreamedEvent): Promise<void> => {
-      if (!streamOpen) return;
-      try {
-        await writer.write(encoder.encode(encodeWireEvent(event)));
-      } catch {
-        // The client hung up. Let the turn finish so state stays consistent,
-        // but stop trying to write.
-        streamOpen = false;
-      }
-    };
 
     // Events waiting for the message row they complete. `hold` defers an event
     // to the next transaction; every transaction writes held events first, so
@@ -155,8 +263,9 @@ export class AgentThread extends DurableObject<Env> {
      * so a message row and the events that complete it commit together or not
      * at all.
      *
-     * Persist first, send second. The client is never shown a `seq` that is not
-     * already durable and therefore not already resumable.
+     * Persist first, send second — unchanged from the POST transport, and the
+     * reason the transport swap needed no rethink. The client is never shown a
+     * `seq` that is not already durable and therefore not already resumable.
      */
     const commit = async (write: TranscriptWrite): Promise<void> => {
       const events =
@@ -169,7 +278,7 @@ export class AgentThread extends DurableObject<Env> {
         events,
       });
       for (let i = 0; i < events.length; i++) {
-        await send({ ...events[i]!, seq: eventSeqs[i]! });
+        this.broadcast({ ...events[i]!, seq: eventSeqs[i]! });
       }
     };
 
@@ -192,50 +301,63 @@ export class AgentThread extends DurableObject<Env> {
 
     agent.subscribe((event) => this.forward(event, commit, hold, usage));
 
-    const turn = (async () => {
-      try {
-        // Held, not sent: it commits in the same transaction as the user
-        // message, which the loop emits a moment later. The two are the same
-        // fact — this turn began — recorded in both tables.
-        hold({ type: "start", model: model.id, thread: this.tenantId });
-        await agent.prompt(prompt);
+    try {
+      // Held, not sent: it commits in the same transaction as the user
+      // message, which the loop emits a moment later. The two are the same
+      // fact — this turn began — recorded in both tables.
+      hold({ type: "start", model: model.id, thread: this.tenantId });
+      await agent.prompt(prompt);
 
-        // The loop reports provider failures through state, not by throwing.
-        if (agent.state.errorMessage) {
-          await commit({
-            events: [{ type: "error", message: agent.state.errorMessage }],
-          });
-        }
-
+      // The loop reports provider failures through state, not by throwing.
+      if (agent.state.errorMessage) {
         await commit({
-          events: [
-            {
-              type: "done",
-              text: lastAssistantText(agent.state.messages),
-              echoCalls: this.read("echo_calls"),
-              stopReason: lastStopReason(agent.state.messages),
-              usage,
-            },
-          ],
+          events: [{ type: "error", message: agent.state.errorMessage }],
         });
-      } catch (err) {
-        await commit({ events: [{ type: "error", message: messageOf(err) }] });
-      } finally {
-        streamOpen = false;
-        await writer.close().catch(() => {});
       }
-    })();
 
-    // The turn outlives the `fetch` return — the response body is still being
-    // written after the Response object is handed back.
-    this.ctx.waitUntil(turn);
+      await commit({
+        events: [
+          {
+            type: "done",
+            text: lastAssistantText(agent.state.messages),
+            echoCalls: this.read("echo_calls"),
+            stopReason: lastStopReason(agent.state.messages),
+            usage,
+          },
+        ],
+      });
+    } catch (err) {
+      await commit({ events: [{ type: "error", message: messageOf(err) }] });
+    }
+  }
 
-    return new Response(readable, {
-      headers: {
-        "content-type": "application/x-ndjson",
-        "cache-control": "no-store",
-      },
-    });
+  /**
+   * Send one event to every attached socket.
+   *
+   * The socket list comes from the runtime, not from a field on this instance.
+   * That is the whole reason `ctx.acceptWebSocket` was used: there is no
+   * in-memory registry to lose. A send that throws is swallowed — the socket is
+   * mid-close, and the `events` table is the record of what happened, not the
+   * delivery.
+   */
+  private broadcast(event: StreamedEvent): void {
+    const frame = encodeFrame(event);
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.send(frame);
+      } catch {
+        // Closing or closed. Nothing to do: the event is already durable.
+      }
+    }
+  }
+
+  /** Send a connection-level frame to one socket. Never stored, never numbered. */
+  private sendTo(ws: WebSocket, event: SocketEvent): void {
+    try {
+      ws.send(encodeFrame(event));
+    } catch {
+      // Same as above.
+    }
   }
 
   /**
@@ -305,8 +427,8 @@ export class AgentThread extends DurableObject<Env> {
 
   /**
    * The stored transcript for this thread. Read-only — it exists so the
-   * persistence can be inspected rather than taken on trust, and so feat-007's
-   * client has something to hydrate from.
+   * persistence can be inspected rather than taken on trust, and so a client
+   * has something to hydrate from.
    */
   history(): ThreadHistory {
     const stored = this.transcript.storedMessages();

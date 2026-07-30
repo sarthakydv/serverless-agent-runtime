@@ -939,3 +939,344 @@ individually; it says nothing about when they arrived.
 
 Hibernation is not tested. The DO was killed with the process, not evicted while
 idle with a socket open. That is feat-008's check.
+
+---
+
+## 2026-07-30 — feat-007: WebSocket token streaming
+
+`POST /thread/:id/chat` is gone. `WebSocket /thread/:id/ws` replaces it, per the
+feature's brief. The `WireEvent` vocabulary, the `commit()` write path, and the
+persist-before-emit rule all crossed over unchanged — the transport swap touched
+the transport only, which is the payoff for having written `src/wire.ts` for two
+transports back in feat-005.
+
+### Decision 1 — how a browser authenticates the upgrade
+
+**The problem.** Commit `e8b840c` gated every route except `/health` behind
+`x-agent-secret`. This feature's acceptance check is a bare HTML client. The
+browser `WebSocket` constructor takes `(url, protocols)` and nothing else —
+there is no `headers` option, and `fetch`-style interception does not apply to
+upgrades. So page JavaScript cannot send `x-agent-secret`, and the acceptance
+check collides head-on with the gate.
+
+**Ran:** enumerated the three places a browser can actually put a credential on
+an upgrade, and picked against two of them.
+
+| Option | Verdict |
+|---|---|
+| `?secret=…` in the URL | **Rejected.** URLs land in Cloudflare request logs, browser history, and any intermediary that records paths. A long-lived shared secret in a logged URL is a durable leak, and this secret has no expiry. |
+| Short-lived ticket from an authenticated POST | **Rejected — machinery that buys nothing here.** The page would still need the shared secret in browser memory to mint the ticket, so the secret's exposure is unchanged; only the logged artefact gets shorter-lived. This is the right answer when a *separate trusted backend* mints the ticket. There isn't one, and auth is out of scope per AGENTS.md. |
+| `Sec-WebSocket-Protocol` | **Chosen.** A real request header, and the only one page JavaScript can influence. Same exposure profile as `x-agent-secret` already has: inside TLS, absent from URLs, history and referrers. |
+
+**Concluded:** the secret rides as a second offered subprotocol,
+`agent-secret.<base64url(secret)>`, alongside the plain label `agent-stream`.
+
+- **The gate is not weakened and was not dropped.** Same secret, same
+  `checkAuth`, same fail-closed-on-missing-binding behaviour, still enforced in
+  the Worker *before* the Durable Object is reached. A caller without the secret
+  gets 401 and never opens a socket. The subprotocol fallback is scoped to the
+  `ws` action only, so the credential cannot be moved onto a plain HTTP request
+  that had a header available all along.
+- **base64url is encoding, not obfuscation.** Subprotocol values must be RFC 7230
+  `token`s; `/` and `=` are not legal there. Encoding means the gate does not
+  silently depend on how the deployed secret happens to be spelled.
+- **The server selects and echoes only `agent-stream`, never the credential
+  subprotocol**, so the 101 response does not mirror the secret back.
+- **Honest limit.** The bare HTML client holds the shared secret in browser
+  memory. That is inherent to "a browser page talks to a gated deployment with no
+  user system", not a property of this envelope — the ticket option has the same
+  property. The gate's threat model is *random internet traffic against a public
+  `workers.dev` hostname*, not a hostile operator, and it is unchanged by this.
+- **Known browser wart, stated rather than papered over:** the WebSocket API
+  does not expose a failed upgrade's HTTP status to page script, so a 401 from
+  the gate is indistinguishable in the client from an unreachable host. The
+  client says exactly that instead of guessing.
+
+**Ran (deployed gate, after redeploy):**
+
+```
+$ for i in $(seq 1 20); do curl -s -o /dev/null -w "%{http_code} " \
+    -H "Upgrade: websocket" -H "Connection: Upgrade" \
+    https://serverless-agent-runtime.saarthak-yadav.workers.dev/thread/gate/ws; done
+401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401
+
+$ (same, 20x, with a WRONG secret in the subprotocol)
+401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401
+
+$ (10x POST /thread/gate/chat WITH the correct secret — the removed route)
+404 404 404 404 404 404 404 404 404 404
+
+$ (5x /health, unauthenticated)
+200 200 200 200 200
+```
+
+### Decision 2 — `ctx.acceptWebSocket`, not `server.accept()`
+
+feat-008 adopts the Hibernation API next, so the constraint now is: no stream
+state in instance memory that cannot survive eviction.
+
+`server.accept()` would oblige `AgentThread` to keep its own `Set<WebSocket>`
+and its own listeners as instance fields — which is precisely that state. The
+hibernatable accept hands socket ownership to the runtime and gives back
+`ctx.getWebSockets()` as the fan-out list, so there is no in-memory registry to
+lose. Taken now as a **state-shape** decision.
+
+**This is not a hibernation claim.** Nothing here has been evicted and woken.
+There is no `serializeAttachment`, no auto-response, and no resume protocol; a
+client that reconnects mid-turn currently rejoins the live stream and misses
+what it was disconnected for. Replaying `WHERE seq > lastSeq` and proving a real
+eviction is feat-008's check, and this feature does not pre-claim it.
+
+The one deliberate exception is `turnInFlight`, a boolean. It is in memory *on
+purpose*: a running turn is an awaited promise inside `webSocketMessage`, which
+pins the instance for the turn's whole duration, so within the lifetime the flag
+describes it cannot be lost — and if the instance does die, losing it is correct,
+because the turn it guarded died too. A lock persisted in SQLite would survive as
+a lock nothing will ever release.
+
+### Decision 3 — one sequence, not two
+
+`seq` is the resume cursor and belongs only to rows in the `events` table.
+Connection-level frames (`attached`, `rejected`) are a **separate union** in
+`src/wire.ts` with no `seq` at all: `attached` *reports* the cursor
+(`lastEventSeq`, read from the events table) and never mints one. Anything that
+carried a `seq` without being a row in that table would be a second numbering,
+and feat-008's resuming client could not tell the two apart.
+
+### Acceptance — the deployed stream, at token granularity
+
+Taken **deployed**, per the carried-forward warning: local `wrangler dev`
+coalesces the provider's SSE body and makes a correct incremental stream look
+batched.
+
+**Ran:** `bun scripts/raw-ws.ts wss://…workers.dev feat007-raw2 --auth subprotocol`
+
+```
+--- handshake response, verbatim ---
+HTTP/1.1 101 Switching Protocols
+Date: Thu, 30 Jul 2026 15:30:36 GMT
+Connection: upgrade
+Upgrade: websocket
+Sec-WebSocket-Accept: 2i23M9+ifyLNNozw8qQaYrQWzwY=
+Sec-WebSocket-Protocol: agent-stream
+Server: cloudflare
+CF-RAY: a23567c94d465deb-DEL
+------------------------------------
+
++1185ms  sent prompt (model=default)
++ 1185ms  seq   -  attached   {"thread":"feat007-raw2","lastEventSeq":0}
++ 1356ms  seq   1  start      {"model":"glm-4.7","thread":"feat007-raw2"}
++ 2462ms  seq   2  tool_call  {"toolName":"echo","args":{"text":"ws-token-stream"}}
++ 2462ms  seq   3  tool_result {"toolName":"echo","isError":false,"result":{"echoed":"ws-token-stream","echoCallsInThisThread":1}}
++ 3325ms  seq   4  text       "The"
+  … 78 more text frames …
++ 8017ms  seq  85  text       "nnections."
++ 8019ms  seq  86  done       {"text":"…877 chars…","echoCalls":1,"stopReason":"stop","usage":{"input":146,"output":161,"cacheRead":512,"cacheWrite":0,"totalTokens":819,"requests":2,"reasoning":0}}
+
+text deltas               82
+distinct arrival ms       54
+first delta               +3325ms
+last delta                +8017ms
+first -> last             4692ms
+reassembled from deltas   877 chars
+done.text                 877 chars
+byte-identical            true
+```
+
+A second deployed run through Bun's own WebSocket client with header auth
+(`bun scripts/ws-client.ts … --auth header`): **102 text deltas across 87
+distinct arrival milliseconds**, first delta +5290 ms, last +10739 ms, span
+5449 ms, 1008 chars reassembled, byte-identical to `done.text`.
+
+**Deployed vs local, same code, same day** — the feat-005 finding reproducing
+exactly as predicted:
+
+| | deployed (`feat007-raw2`) | local (`feat007-local`) |
+|---|---|---|
+| text deltas | 82 | 5 |
+| distinct arrival moments | **54** | **3** |
+
+**Concluded:** tokens arrive individually from the deployed Worker, over seconds,
+and every one is a durable row before it is sent. Nothing is chunked on a timer
+and nothing is buffered to the end. n = 2 deployed turns, one client location,
+`glm-4.7`. **Not** a resume number — feat-019 owns end-to-end latency.
+
+### ✅ ACCEPTANCE — tokens render incrementally in a bare HTML client
+
+The feature's actual done-criterion. `public/client.html` — one file, no build,
+no framework, no dependency — opened from the filesystem (`file://`, so the
+handshake carries `Origin: null`; a WebSocket upgrade is not subject to the
+same-origin policy, which is why no CORS arrangement is needed) and pointed at
+the **deployed** Worker. The secret was pasted into the page and travelled in
+`Sec-WebSocket-Protocol`.
+
+**Got, from the page itself:**
+
+```
+done — 85 text deltas in 83 distinct arrival milliseconds, first delta +4186ms,
+last +9825ms, span 5639ms.
+rendered 815 chars; done.text is 815 chars; identical: true
+usage: 823 tokens over 2 provider requests
+
++9088ms  seq  77  text      "mable "
++9375ms  seq  78  text      "even under"
++9392ms  seq  79  text      " failures, de"
++9393ms  seq  80  text      "livering a"
++9395ms  seq  81  text      " re"
++9524ms  seq  82  text      "liable"
++9527ms  seq  83  text      ", at-"
++9530ms  seq  84  text      "least-onc"
++9747ms  seq  85  text      "e delivery"
++9749ms  seq  86  text      " model for"
++9756ms  seq  87  text      " real-time ap"
++9825ms  seq  88  text      "plications."
++9835ms  seq  89  done      stopReason=stop echoCalls=1 usage={"input":658,"output":165,"cacheRead":0,"cacheWrite":0,"totalTokens":823,"requests":2,"reasoning":0}
+```
+
+The answer pane is written in exactly one place, `els.answer.append(delta)`, one
+call per received frame. There is no timer, no buffer, and no re-render: a delta
+on the wire is a paint. The blinking cursor is the page's only animation and it
+is CSS on the container, not the text.
+
+**Corroborated server-side, independently of what the page reported:**
+
+```
+$ GET /thread/feat007-browser/events?since=0
+event rows: 89 | seq 1 -> 89 | gapless: True
+by type: {'start': 1, 'tool_call': 1, 'tool_result': 1, 'text': 85, 'done': 1}
+stored deltas reassemble to 815 chars; done.text 815 chars; identical: True
+distinct commit ts across the 85 text rows: 82
+
+$ GET /thread/feat007-browser/history
+{'thread': 'feat007-browser', 'messages': 4, 'events': 89, 'lastEventSeq': 89,
+ 'contextMessages': 4, 'echoCalls': 1}
+message rows: [(1, 'user'), (2, 'assistant'), (3, 'toolResult'), (4, 'assistant')]
+```
+
+**The number worth keeping:** the Durable Object committed those 85 deltas at
+**82 distinct millisecond timestamps**, and the browser received them at **83
+distinct arrival milliseconds**. Two independently recorded clocks — one written
+into SQLite by the DO before sending, one taken by `performance.now()` in the
+page — agreeing to within one moment. That is what rules out the deltas having
+been produced or paced anywhere except the model stream.
+
+**Concluded: feat-007's acceptance check passes.** 85 tokens, rendered one at a
+time, over 5.6 seconds, in a bare HTML client, against the deployed Worker,
+through the gate.
+
+### The events really are rows, and the sequence is gapless
+
+**Ran:** `GET /thread/feat007-raw2/history` and `/events?since=0` after the turn.
+
+```
+{'thread': 'feat007-raw2', 'messages': 4, 'events': 86, 'lastEventSeq': 86,
+ 'contextMessages': 4, 'echoCalls': 1}
+message rows: [(1, 'user'), (2, 'assistant'), (3, 'toolResult'), (4, 'assistant')]
+
+event rows: 86
+seq range: 1 -> 86
+gapless: True
+by type: {'start': 1, 'tool_call': 1, 'tool_result': 1, 'text': 82, 'done': 1}
+stored deltas reassemble to 877 chars; done.text 877 chars; identical: True
+
+$ /thread/feat007-raw2/events?since=60
+since=60 returns 26 rows, first seq 61 last seq 86
+```
+
+82 rows for 82 rendered deltas, on the same numbers the client saw. `seq > 60`
+is feat-008's replay query, answering correctly today.
+
+### Fan-out and one-turn-at-a-time, deployed
+
+**Ran:** two sockets on one thread; A prompts, B prompts 1.5 s into A's turn,
+then B sends garbage.
+
+```
+A attached, lastEventSeq=0
+B attached, lastEventSeq=0
+A sent a prompt
+B REJECTED: a turn is already running on this thread
+B REJECTED: frame must be JSON
+B REJECTED: unknown frame type "resume"; expected "prompt"
+A received 37 events, seq 1..37
+B received 37 events, seq 1..37
+identical event streams (seq + type): true
+```
+
+**Concluded:** the broadcast really does come from `ctx.getWebSockets()` and not
+from the requesting socket — B never asked for anything and saw the identical
+stream. Concurrent turns are refused rather than queued, so the caller finds out
+instead of waiting on something it cannot see.
+
+### ⚠️ Bun's WebSocket client cannot exercise the subprotocol path
+
+**Ran:** Bun 1.2.15 `new WebSocket(url, protocols)` against workerd, local.
+
+```
+header auth, no subprotocol offered            -> OPEN
+subprotocol auth, server echoes agent-stream   -> CLOSE code=1002
+subprotocol auth, server echoes NOTHING        -> CLOSE code=1002
+header auth + agent-stream offered (echoed)    -> CLOSE code=1002
+```
+
+1002 is "protocol error". It fires whenever Bun offers *any* subprotocol,
+whether or not the server selects one and whether or not the secret is involved
+at all. Bun's client against a **Bun** server with the same offer opens fine.
+
+**Ran (control, to place the fault):** a client built on a raw TCP socket with no
+WebSocket library in the path, writing the byte-identical browser handshake.
+
+```
+--- handshake response ---
+HTTP/1.1 101 Switching Protocols
+Connection: Upgrade
+Upgrade: websocket
+Sec-WebSocket-Accept: ExOPuA2A10rBoIy6C/fYMbnGRiU=
+Sec-WebSocket-Protocol: agent-stream
+--------------------------
++4ms  {"type":"attached","thread":"raw","lastEventSeq":0}
+```
+
+**Concluded:** the server's handshake is spec-correct — 101, correct
+`Sec-WebSocket-Accept`, exactly one selected subprotocol echoed — and a
+conforming client opens and streams. The 1002 is Bun's client, not workerd and
+not our code. `scripts/raw-ws.ts` was kept for this reason: it is the only
+headless witness for the browser's auth path, and it is what produced the
+deployed acceptance numbers above.
+
+**Not established:** the mechanism inside Bun. Not investigated, not claimed.
+
+### Incidental: a send immediately after `acceptWebSocket` is not lost
+
+The `attached` frame is written before the 101 `Response` is returned. It arrives
+— visible at `+4ms` in the raw-socket capture above and in every deployed run.
+Worth recording because the opposite would have been a silent, timing-dependent
+hole in feat-008's resume handshake.
+
+### Token spend for this feature
+
+Summed from the stored `done` events, not estimated:
+
+| thread | turns | tokens | provider requests |
+|---|---|---|---|
+| `feat007` (deployed, header auth) | 1 | 850 | 2 |
+| `feat007-raw` (deployed, subprotocol) | 1 | 812 | 2 |
+| `feat007-raw2` (deployed, subprotocol) | 1 | 819 | 2 |
+| `feat007-fanout` (deployed, 2 sockets) | 1 | 685 | 2 |
+| `feat007-local` (local smoke test) | 1 | 281 | 2 |
+| `feat007-browser` (**the acceptance run**) | 1 | 823 | 2 |
+| **total** | **6** | **4 270** | **12** |
+
+No dollar figure — the z.ai coding plan publishes no per-token rates, the same
+reason `src/model.ts` carries `cost: 0`.
+
+### What feat-007 does NOT establish
+
+- **Hibernation.** Not tested. No eviction, no wake, no `serializeAttachment`.
+  feat-008.
+- **Resume.** A client that reconnects mid-turn rejoins live and misses the gap.
+  The cursor and the replay query both work (`?since=60` above); the protocol
+  that uses them does not exist yet. feat-008.
+- **Latency.** n = 2 deployed turns from one client location on `glm-4.7`.
+  feat-019 owns end-to-end turn latency.
+- **Behaviour under load or with many sockets.** Two sockets, one thread.
