@@ -174,9 +174,9 @@
       "dependencies": [
         "feat-014"
       ],
-      "status": "not-started",
-      "verification": "An infinite loop in model-written code, submitted through run_js, terminates on the wall-clock timeout and reports a clean failure without taking down the Durable Object. Output over the cap is truncated and says so.",
-      "evidence": ""
+      "status": "done",
+      "verification": "bun scripts/limits-probe.ts <deployed-host> (17 checks, exits non-zero if any fails, zero model tokens). An infinite loop submitted through run_js terminates on the declared CPU ceiling and a yielding loop on the wall clock, both reporting a clean failure, with the Durable Object proved intact by feat-008's durable boot counter and a successful request afterwards. Output over the cap is truncated and says so. Both directions are checked: the controls fail the script if a limit fires on ordinary work or on output below the cap. Plus bun test test/code-mode.test.ts.",
+      "evidence": "DONE - an infinite loop terminates on the declared 5000ms CPU ceiling in ~7.5s and a yielding loop on the 20000ms wall clock, both reporting a clean typed failure, with the Durable Object never reconstructed (boots 1 before and after); output over the cap is truncated and says so. Full verbatim output: docs/evidence/feat-016.md"
     },
     {
       "id": "feat-017",

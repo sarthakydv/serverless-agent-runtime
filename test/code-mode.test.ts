@@ -6,12 +6,22 @@ import {
   RUNNER_MODULE,
   USER_MODULE,
   type RunJsResult,
+  type RunTruncation,
 } from "../src/code-mode";
 import {
   createRunJsTool,
+  INCOMPLETE_PREFIX,
   NO_OUTPUT_NOTE,
   SANDBOX_ERROR_PREFIX,
 } from "../src/tools";
+import {
+  MAX_LOG_LINE_CHARS,
+  MAX_LOG_LINES,
+  MAX_RESPONSE_BYTES,
+  MAX_RESULT_CHARS,
+  SANDBOX_CPU_MS,
+  SANDBOX_WALL_MS,
+} from "../src/exec-limits";
 import type { SandboxHost } from "../src/sandbox-host";
 
 /**
@@ -52,6 +62,7 @@ interface Recorded {
   name: string | null;
   code: Record<string, unknown>;
   body: unknown;
+  signal?: AbortSignal;
 }
 
 /**
@@ -62,6 +73,7 @@ interface Recorded {
  */
 function fakeLoader(options: {
   reply?: unknown;
+  rawBody?: string;
   throwOnFetch?: Error;
   status?: number;
 }): { loader: WorkerLoader; calls: Recorded[] } {
@@ -72,17 +84,24 @@ function fakeLoader(options: {
       return {
         getEntrypoint() {
           return {
-            async fetch(_url: string, init: { body?: string }) {
+            async fetch(
+              _url: string,
+              init: { body?: string; signal?: AbortSignal },
+            ) {
               calls.push({
                 name,
                 code,
                 body: init?.body === undefined ? undefined : JSON.parse(init.body),
+                signal: init?.signal,
               });
               if (options.throwOnFetch) throw options.throwOnFetch;
-              return new Response(JSON.stringify(options.reply ?? {}), {
-                status: options.status ?? 200,
-                headers: { "content-type": "application/json" },
-              });
+              return new Response(
+                options.rawBody ?? JSON.stringify(options.reply ?? {}),
+                {
+                  status: options.status ?? 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
             },
           };
         },
@@ -439,5 +458,242 @@ describe("the harness that runs inside the isolate", () => {
     expect(RUNNER_MODULE).toContain('text === "{}"');
     expect(RUNNER_MODULE).toContain("Object.getPrototypeOf(result)");
     expect(RUNNER_MODULE).toContain("text === undefined");
+  });
+});
+
+/**
+ * feat-016 — execution limits.
+ *
+ * The same division of labour as the rest of this file, and it matters more
+ * here than anywhere else: **whether a limit actually stops an isolate is not
+ * testable under `bun test`**, because there is no isolate. A fake loader that
+ * "times out" would be a fake timing itself out.
+ *
+ * So these cover only the Durable-Object half, which is nonetheless the half
+ * that was wrong: that the limits are declared where they have to be declared,
+ * that a limit failure is classified as a limit and not as a load failure, that
+ * an error which is *not* a limit keeps its old reading, and that `complete`
+ * means what feat-012 made it mean.
+ *
+ * What a running isolate does about any of it — that `while (true) {}` is
+ * killed, that a yielding loop is not killed by the CPU limit, what the wall
+ * clock does to an isolate that is still running — is measured deployed and
+ * pasted in `docs/evidence/feat-016.md`.
+ */
+describe("the limits are declared where the platform can enforce them", () => {
+  test("the loaded worker carries a CPU ceiling this repository chose", async () => {
+    // Not inherited. The platform's own ceiling was measured at ~34.5 s on this
+    // deployment, but it is undocumented and free to move; this one is in the
+    // repository beside the reason for its value.
+    const { calls } = await run({ reply: isolateReply() });
+
+    expect(calls[0]!.code.limits).toEqual({ cpuMs: SANDBOX_CPU_MS });
+  });
+
+  test("the wall clock rides on the fetch, not on a differenced clock", async () => {
+    // The distinction this asserts is the whole of feat-016's first constraint.
+    // A Workers `Date.now()` advances only on I/O — on a deployed run the
+    // platform killed after ~34.5 s of real time, this field read 8 ms — so a
+    // deadline computed by subtracting two readings would fire on exactly the
+    // runs it exists for, which is to say never.
+    const { calls } = await run({ reply: isolateReply() });
+
+    expect(calls[0]!.signal).toBeInstanceOf(AbortSignal);
+    expect(calls[0]!.signal!.aborted).toBe(false);
+  });
+});
+
+describe("a limit failure says it was a limit", () => {
+  test("the CPU kill is no longer reported as a failure to load", async () => {
+    // The measured regression this fixes: the runtime throws
+    // `Worker exceeded CPU time limit.` into the Durable Object at the same
+    // place an unparseable module lands, so a model whose code had run for
+    // thirty-four seconds was told its code could not be loaded.
+    const { result } = await run({
+      throwOnFetch: new Error("Worker exceeded CPU time limit."),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.failedAt).toBe("limit");
+    expect(result.failedAt).not.toBe("load");
+    expect(result.limit).toEqual({
+      kind: "cpu",
+      limit: SANDBOX_CPU_MS,
+      enforcedBy: "platform",
+    });
+    // The platform's own words are kept; the advice is added, not substituted.
+    expect(result.error?.message).toContain("Worker exceeded CPU time limit.");
+    expect(result.error?.message).toContain("loop that never ends");
+  });
+
+  test("the wall clock is reported as the Durable Object's, not the platform's", async () => {
+    const timeout = new Error("The operation timed out.");
+    timeout.name = "TimeoutError";
+    const { result } = await run({ throwOnFetch: timeout });
+
+    expect(result.failedAt).toBe("limit");
+    expect(result.limit).toEqual({
+      kind: "wall-clock",
+      limit: SANDBOX_WALL_MS,
+      enforcedBy: "durable-object",
+    });
+    // `enforcedBy` is the honest field: only the runtime can stop an isolate
+    // that is not yielding, and this one is not the runtime.
+    expect(result.limit!.enforcedBy).toBe("durable-object");
+  });
+
+  test("CONTROL: an ordinary failure is still a load failure and claims no limit", async () => {
+    // The direction that makes the two tests above worth anything. A classifier
+    // that answered "limit" to everything would pass them both.
+    const { result } = await run({
+      throwOnFetch: new SyntaxError("Unexpected token '}'"),
+    });
+
+    expect(result.failedAt).toBe("load");
+    expect(result.limit).toBeNull();
+    expect(result.error?.message).toBe("Unexpected token '}'");
+  });
+});
+
+describe("a capped result is never mistakable for a complete one", () => {
+  test("CONTROL: an ordinary run is complete and carries nothing to explain", async () => {
+    // The cap must not trip below itself. A `complete` that is always false is
+    // indistinguishable from one that works.
+    const { result } = await run({ reply: isolateReply() });
+
+    expect(result.complete).toBe(true);
+    expect(result.truncated).toEqual([]);
+    expect(result.resultPreview).toBeUndefined();
+  });
+
+  test("what the isolate cut is carried through, and `complete` follows from it", async () => {
+    const cut: RunTruncation[] = [{ what: "log-lines", limit: 200, had: 5000 }];
+    const { result } = await run({
+      reply: isolateReply({ truncated: cut }),
+    });
+
+    expect(result.truncated).toEqual(cut);
+    // Exactly feat-012's rule, one field instead of two: `complete` is
+    // `truncated.length === 0` and is not set independently of it.
+    expect(result.complete).toBe(false);
+  });
+
+  test("an over-sized value comes back as a labelled prefix, never as a partial value", async () => {
+    const { result } = await run({
+      reply: isolateReply({
+        result: undefined,
+        resultPreview: '{"rows":[1,2,3',
+        truncated: [{ what: "result", limit: MAX_RESULT_CHARS, had: 900_000 }],
+      }),
+    });
+
+    // The value is absent rather than truncated: JSON cut at an arbitrary
+    // offset is not a smaller value, it is a broken one.
+    expect("result" in result).toBe(false);
+    expect(result.resultPreview).toBe('{"rows":[1,2,3');
+    expect(result.complete).toBe(false);
+  });
+
+  test("a reply too large to read is a limit failure, not a parse crash", async () => {
+    // The outer bound, and the reason it exists: the harness that applies the
+    // inner caps shares `globalThis` with model-written code, so its output is
+    // not something this side gets to assume the size of.
+    const { result } = await run({
+      rawBody: `{"ok":true,"pad":"${"x".repeat(MAX_RESPONSE_BYTES + 1000)}"}`,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.failedAt).toBe("limit");
+    expect(result.limit?.kind).toBe("response-bytes");
+    expect(result.limit?.enforcedBy).toBe("durable-object");
+    expect(result.error?.name).toBe("OutputTooLarge");
+    expect(result.complete).toBe(false);
+    expect(result.truncated[0]!.what).toBe("response-bytes");
+  });
+});
+
+describe("what the model reads about a limit", () => {
+  async function callTool(
+    options: Parameters<typeof fakeLoader>[0],
+  ): Promise<{ text: string; details: RunJsResult }> {
+    const { loader } = fakeLoader(options);
+    const result = await createRunJsTool(runViaLoader(loader)).execute(
+      "call-1",
+      { code: "export default () => 1;" } as never,
+    );
+    const first = result.content[0];
+    return {
+      text: first && first.type === "text" ? first.text : "",
+      details: result.details as RunJsResult,
+    };
+  }
+
+  test("a CPU kill is shouted, named as a limit, and told what to do", async () => {
+    const { text } = await callTool({
+      throwOnFetch: new Error("Worker exceeded CPU time limit."),
+    });
+
+    expect(text.startsWith(SANDBOX_ERROR_PREFIX)).toBe(true);
+    expect(text).toContain("your code hit an execution limit");
+    expect(text).not.toContain("your code could not be loaded");
+  });
+
+  test("a truncated but successful run is INCOMPLETE, not an error", async () => {
+    // It is not a failure — the code was right and the output was too big — and
+    // it must not read as a whole answer either. Same prefix as feat-013's file
+    // tools, deliberately: one convention in this repository, not two.
+    const { text, details } = await callTool({
+      reply: isolateReply({
+        truncated: [{ what: "log-lines", limit: 200, had: 5000 }],
+      }),
+    });
+
+    expect(text.startsWith(INCOMPLETE_PREFIX)).toBe(true);
+    expect(text).not.toContain(SANDBOX_ERROR_PREFIX);
+    expect(details.ok).toBe(true);
+    // The numbers are the point: "you printed 5000 lines and 200 came back" is
+    // actionable where "output was truncated" is only a reason to retry.
+    expect(text).toContain("5000");
+    expect(text).toContain("200");
+  });
+
+  test("CONTROL: a complete run gets no warning bolted onto it", async () => {
+    const { text } = await callTool({ reply: isolateReply() });
+
+    expect(text.startsWith(INCOMPLETE_PREFIX)).toBe(false);
+    expect(text.startsWith(SANDBOX_ERROR_PREFIX)).toBe(false);
+    expect(JSON.parse(text).complete).toBe(true);
+  });
+});
+
+describe("the caps the isolate applies to itself", () => {
+  // Structural, for the reason stated at the top of this file: `RUNNER_MODULE`
+  // does not execute here. What it does under a real isolate is in
+  // `docs/evidence/feat-016.md`, measured deployed.
+
+  test("every cap is compiled into the harness rather than trusted to the caller", () => {
+    expect(RUNNER_MODULE).toContain(`const MAX_LOG_LINES = ${MAX_LOG_LINES};`);
+    expect(RUNNER_MODULE).toContain(
+      `const MAX_LOG_LINE_CHARS = ${MAX_LOG_LINE_CHARS};`,
+    );
+    expect(RUNNER_MODULE).toContain(`const MAX_RESULT_CHARS = ${MAX_RESULT_CHARS};`);
+  });
+
+  test("dropped lines are counted, not merely dropped", () => {
+    // "You printed 200 lines" and "you printed 5 000 and were shown 200" are
+    // different facts, and only one of them is true.
+    expect(RUNNER_MODULE).toContain("logLinesDropped++");
+    expect(RUNNER_MODULE).toContain("logLineCharsCut++");
+    expect(RUNNER_MODULE).toContain("longestLogLine");
+  });
+
+  test("the over-sized result is replaced by a preview, and never sent as itself", () => {
+    expect(RUNNER_MODULE).toContain("payload.resultPreview = text.slice(0, MAX_RESULT_CHARS)");
+    // The guard comes before `payload.result = result`, or an over-sized value
+    // would be attached and the cap would be decorative.
+    const guard = RUNNER_MODULE.indexOf("text.length > MAX_RESULT_CHARS");
+    const attach = RUNNER_MODULE.indexOf("payload.result = result");
+    expect(guard).toBeGreaterThan(-1);
+    expect(attach).toBeGreaterThan(guard);
   });
 });

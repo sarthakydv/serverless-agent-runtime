@@ -1999,3 +1999,128 @@ Three things feat-014 hands it, which it should not undo:
   share of traffic. feat-014 confirmed the new tool count by polling
   `GET /thread/:id/tools` until it read 9 six times running before measuring
   anything.
+
+---
+
+# Session 16 — feat-016, execution limits
+
+## What was asked for, and why it produced less code than expected
+
+The brief said to treat the feature as a **measurement, not only an
+implementation**: to find out what Cloudflare already does to a runaway isolate
+*before* deciding what to build on top of it, and to say so if the platform's
+behaviour turned out to be better than the plan assumed. It did.
+
+Two probe scripts ran against the pre-feature deployment
+(`e1569f29-1d2c-4881-8c9c-cb75b2a14432`) before a line of the feature was
+written. Both are preserved with their output in
+`docs/probes/feat-016-baseline-probe.md`, because the deployment they measured no
+longer exists and a measurement is only worth the code that took it.
+
+**Round 1 answered the headline question and made the feature smaller.**
+`export default () => { while (true) {} }` already terminated: the Durable Object
+received a thrown `Worker exceeded CPU time limit.` at ~34.5 s, and the Durable
+Object already survived — same instance id, `boots` unchanged, next request in
+140 ms. So `run_js` had never been unbounded, and the CPU half of feat-016 could
+only ever be a *tightening and a naming* of a bound that was already there. That
+is what it is, and `src/exec-limits.ts` says so beside the constant rather than
+implying the feature created the guarantee.
+
+**Round 2 stopped that from becoming the wrong conclusion.** A loop that yields —
+`for (;;) await new Promise((r) => setTimeout(r, 50))` — burns almost no CPU, and
+it was still running when the client gave up at 240 013 ms. Nothing killed it. A
+CPU limit and a wall-clock limit bound different quantities, and had round 1 been
+the only measurement taken, "the platform already handles it" would have shipped
+the one case that actually runs forever with nothing bounding it at all.
+
+## The finding that changed the implementation
+
+Round 1 also produced a number that looked like noise and was not:
+`elapsedMs`, measured *inside* the Durable Object, read **8 ms** for a run that
+took 33 850 ms of real time. Across four runs: 8, 13, 15, 530. A Workers
+`Date.now()` advances only on I/O.
+
+That is fatal to the obvious implementation. A wall-clock timeout built by
+differencing two `Date.now()` readings inside the Durable Object would consult a
+clock that does not move on precisely the runs the timeout exists for. It would
+have passed a unit test, passed review, and never fired. `SANDBOX_WALL_MS` is
+enforced with `AbortSignal.timeout` on the fetch instead, and the doc comment on
+`elapsedMs` — which used to say "wall clock" — was corrected, because it was a
+false statement sitting in the repository.
+
+Round 1 turned up a second correction. The platform's CPU error arrives in
+`runCode`'s `catch`, which is also where an unparseable module lands, so every
+runaway had been reported as `failedAt: "load"` — a model whose code had run for
+thirty-four seconds was being told its code could not be loaded. `failedAt:
+"limit"` and the `RunLimit` record exist for that.
+
+## The check that was hardest to make honest
+
+The brief's first constraint: *an `await` that returns while the isolate keeps
+running is not a timeout; it is a lie that passes its own test.* From the caller,
+a deadline that terminates the isolate and one that merely abandons it are
+identical — same duration, same error, same everything.
+
+So the sandbox was made to write a counter to its own filesystem on every pass of
+the loop, and the counter was read twice **after** the deadline had already
+fired: `7477` immediately, `7477` twenty seconds later. It stopped.
+
+What that establishes is that the isolate stopped affecting the system. It does
+not establish that V8 reclaimed it at that instant, which is not observable from
+the caller — and `docs/DECISIONS.md`, `docs/evidence/feat-016.md` and
+`RunLimit.enforcedBy` all decline to claim it. They do not need it: the two
+limits compose. `cpuMs: 5000` bounds the isolate's CPU independently of the
+Durable Object's deadline, so the worst case an abandoned isolate can reach is
+5 000 ms of CPU — and that bound was measured firing, at 7 511 ms of client wall
+clock against the ~34.5 s it took before.
+
+## Incidental findings, recorded because they were free
+
+- **`ctx.log` survives a killed run and `console.log` does not.** feat-015 built
+  that distinction and noted it had no consequence yet because nothing killed an
+  isolate mid-run. Measured now, both before and after the feature: `logs: []`,
+  `hostLog: [{"seq":1,...}]`.
+- **Dynamic Workers are capped at 4 concurrent invocations per request**, with a
+  verbatim message. Five concurrent runaways plus one ordinary run queued into
+  waves; the ordinary run took 102 831 ms while they were in flight and 122 ms
+  once they drained, and the Durable Object survived it. This is a second,
+  measured reason for `executionMode: "sequential"` on `run_js` — until now that
+  flag was justified only by ordering.
+
+## What was deliberately not done
+
+- **No second CPU-guarding layer.** The platform's mechanism is the only thing
+  that can stop an isolate that never yields, so anything built on top of it
+  would have been redundant work that looked thorough.
+- **`scripts/code-check.ts`'s stale assertion was left alone.** It expects
+  `envKeys` to be `[]`, which feat-015 deliberately made `["host"]`. It fails for
+  a reason that is not a defect, and quietly editing feat-014's acceptance script
+  during feat-016 would have been a scope breach dressed up as tidiness. It is
+  recorded in the evidence file, in `progress.md` and in the handoff instead.
+- **`ctx.fs` is still unbounded in bytes.** feat-016 bounds time and output, not
+  storage. The liveness probe wrote 7 477 times in 20 s and nothing capped it.
+  Stated as a residual limit rather than half-fixed.
+
+## Reuse rather than invention
+
+`complete` and `truncated` are feat-012's shape and feat-013's prefix, not a
+second convention: same word, same rule (`truncated.length === 0`), same
+`INCOMPLETE RESULT:` banner. A model that has learned what an incomplete `grep`
+looks like reads an incomplete `run_js` the same way.
+
+The one genuinely new decision is that an over-sized result is **not** sent. JSON
+cut at an arbitrary offset is not a smaller value, it is a broken one, so the
+value is withheld and `resultPreview` carries a prefix that announces itself as a
+prefix.
+
+## Harness note
+
+`bun test` hung once on `test/fs.test.ts` under a load average of 24, with the
+same file completing in 156 ms on its own and the full suite in 718 ms
+immediately after. It did not reproduce. Recorded because a cold session that
+meets it will otherwise go looking for a bug that is not there.
+
+Also: `bun run typecheck` was not re-run after the new tests were appended, and
+`./init.sh` caught it — `what: string` had widened where `RunTruncation` was
+wanted. The gate worked, which is the whole argument for having one that can
+fail.

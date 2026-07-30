@@ -6,16 +6,16 @@ startup. Per-feature evidence lives in `docs/evidence/<feat-id>.md`.
 
 ## Current State
 
-**Last updated:** 2026-07-31 (session 15 — harness alignment, no feature work)
+**Last updated:** 2026-07-31 (session 16 — feat-016, execution limits)
 **Active feature:** none. Nothing is `in-progress`.
-**Next feature:** **feat-016 (execution limits)** — the last feature in M3 and the
-only thing feat-017 is waiting on.
+**Next feature:** **feat-017 (eval harness)** — the first feature of M4.
 
-**M0, M1 and M2 are complete. M3 is one feature from finished.** feat-001 →
-feat-015 are `done`, each with its acceptance output pasted verbatim in
-`docs/evidence/`. The agent loop, its transcript, its filesystem and its sandbox
-all live inside one Durable Object; model-written JavaScript runs in a fresh V8
-isolate per call with `ctx.fs` / `ctx.http` / `ctx.log` as its only capabilities.
+**M0, M1, M2 and M3 are complete.** feat-001 → feat-016 are `done`, each with its
+acceptance output pasted verbatim in `docs/evidence/`. The agent loop, its
+transcript, its filesystem and its sandbox all live inside one Durable Object;
+model-written JavaScript runs in a fresh V8 isolate per call with `ctx.fs` /
+`ctx.http` / `ctx.log` as its only capabilities, and that execution is now bounded
+in CPU, in wall clock and in output size.
 
 Run `./init.sh` for the tracker's own count of what is done, what is in flight,
 and what is next available. Do not read `feature_list.json` end to end — read the
@@ -28,7 +28,7 @@ entry for the feature you are taking.
 | M0 — de-risk the bindings | feat-001 … feat-004 | **complete** |
 | M1 — agent in the DO | feat-005 … feat-008 | **complete** |
 | M2 — filesystem | feat-009 … feat-013 | **complete** |
-| M3 — code mode | feat-014, feat-015 done; **feat-016 open** | 2/3 |
+| M3 — code mode | feat-014 … feat-016 | **complete** |
 | M4 — evidence | feat-017 … feat-022 | not started |
 
 One line per finished feature. The full pasted output is in
@@ -51,58 +51,52 @@ One line per finished feature. The full pasted output is in
 | feat-013 File tool surface | seven file tools, counted by the deployed Worker rather than written down |
 | feat-014 `run_js` via the Worker Loader | the agent solves an arithmetic task by writing code; the guessing arm is shown |
 | feat-015 Capability stubs + tenant binding | ten attacks run deployed, every one fails |
+| feat-016 Execution limits | runaway dies at 7.5 s on a declared CPU ceiling, yielding loop at 20 s on the wall clock, DO never reconstructed |
 
 ### What's in progress
 
 Nothing.
 
-### The harness, as of session 15
+### The harness
 
-`./init.sh` **can now fail.** It could not before: `typecheck`, `bun test` and
-the tracker check each ended in `|| echo "FAILED: …"` under `set -e`, which makes
-the command succeed. Failures are counted now and it exits 1 naming each. It runs
-`bun install` · `typecheck` · `lint` · `bun test` ·
-`scripts/check-feature-list.ts` · `scripts/decisions-index.ts --check`, and
-`.github/workflows/ci.yml` runs the same set (never executed — nothing is pushed).
+`./init.sh` **can fail** (it could not before session 15) and runs `bun install` ·
+`typecheck` · `lint` · `bun test` · `scripts/check-feature-list.ts` ·
+`scripts/decisions-index.ts --check`, exiting 1 naming each failure.
+`.github/workflows/ci.yml` runs the same set and has never executed — nothing is
+pushed. **`docs/DECISIONS.md`'s index is generated:** append, then
+`bun run decisions-index`, or the next `./init.sh` fails. Details and the reasons
+for the three disabled Biome rules are in `session-handoff.md` and
+`docs/DECISIONS.md`.
 
-- **`scripts/check-feature-list.ts`** replaces the orchestration root's
-  `../scripts/check-feature-list.py`, which resolved on one machine and degraded
-  to a green `note: not found` everywhere else. Three rules: every feature has a
-  `verification` command, no `done` feature has empty `evidence`, at most one
-  feature `in-progress`.
-- **`verification` is on all 22 features**, with `"verification_required": true`
-  so it is enforced, not noted. Each is that feature's `**Check:**` from
-  `docs/TASKS.md` reconciled with its evidence file. **feat-009's is deliberately
-  not runnable at HEAD and says so** — its probe was reverted after the
-  measurement, into `docs/probes/feat-009-ceiling-probe.md`.
-- **Biome 2.5.6**, covering `scripts/` as well as `src/` and `test/` (`tsc` sees
-  only the latter two). Rules disabled and why: `docs/DECISIONS.md`, 2026-07-31.
-- **`docs/DECISIONS.md`'s index is generated.** Append, then
-  `bun run decisions-index`, or the next `./init.sh` fails.
+### What's next — feat-017 (eval harness)
 
-### What's next — feat-016 (execution limits)
+M3 is closed. feat-017 is `evals/tasks/*.json` — seed files, prompt, programmatic
+checker — with a runner that spins a fresh thread per task and records pass/fail,
+tokens and wall-clock. **Check:** `bun run evals` prints a results table.
 
-There is still **no wall-clock timeout, no output size cap and no cap on captured
-logs** on `run_js`, and an infinite loop in model-written code has never been
-tried. feat-015 widened the gap rather than narrowing it: `ctx.fs.write` takes a
-string of any length, so a sandbox that provably cannot read another tenant's
-file can still spill unbounded bytes to R2.
+Two things feat-016 leaves it that are worth knowing before it starts.
 
-`WorkerStubEntrypointOptions.limits` (`cpuMs`, `subRequests`) and
-`WorkerLoaderWorkerCode.limits` exist in `@cloudflare/workers-types`. **Whether
-they behave as documented is a measurement, not a reading.**
+- **Every `run_js` result now carries `complete`, `truncated` and `limit`.** A run
+  that hit a cap is `ok: true, complete: false` — successful and partial. An eval
+  checker that reads only `ok` will score a truncated answer as a clean pass.
+- **`usage` already rides on every `done` event**, and tokens per task are an eval
+  result rather than an accounting line. No dollar figure, ever.
 
-Drive it through `POST /thread/:id/run`, which runs the sandbox with no model in
-the loop — an infinite loop can be measured before it is ever put in front of a
-model, and it costs zero model tokens. `scripts/sandbox-probe.ts` and
-`scripts/isolation-probe.ts` are the patterns.
+### What feat-016 established about the sandbox's bounds
 
-**Free evidence to collect while in there:** `ctx.log` writes a row in the DO's
-SQLite *before the call returns*, where `console.log` only survives if the
-isolate lives long enough to return a response. Nothing kills an isolate mid-run
-today, so that distinction has never mattered — feat-016 is what makes it real.
-When a timeout kills a run, the `hostLog` rows should still be there and the
-in-isolate `logs` should not.
+Two entries in `docs/DECISIONS.md`; verbatim output in
+`docs/evidence/feat-016.md`; the pre-feature baseline scripts and their output in
+`docs/probes/feat-016-baseline-probe.md`. Three findings a cold session needs:
+
+- **The platform already bounded CPU, so the feature is thinner than planned.**
+  `while (true) {}` was already killed with a verbatim `Worker exceeded CPU time
+  limit.` at ~34.5 s and the DO already survived. `limits: { cpuMs: 5000 }`
+  tightens and *names* that bound; it does not create one.
+- **A loop that yields was not bounded at all** — it ran past 240 013 ms
+  untouched. That is what the 20 000 ms wall clock closes, and why "the platform
+  handles it" would have been the wrong conclusion from the CPU result alone.
+- **`ctx.log` survives a killed run and `console.log` does not**, measured. The
+  distinction feat-015 built is real rather than latent now.
 
 ## Blockers / Risks
 
@@ -118,6 +112,23 @@ Open only. Everything resolved is in `docs/history/sessions.md`.
   sockets on one thread), a replay large enough to matter, concurrent writers on
   one path, whether the M1 chain would deploy on the *free* plan (academic — the
   account is paid).
+- **`ctx.fs` is still unbounded in bytes.** feat-016 bounds time and output, not
+  storage. A sandbox can still spill to R2 for as long as its wall clock lasts —
+  the liveness probe wrote 7 477 times in 20 s and nothing capped it. Stated in
+  `docs/DECISIONS.md` rather than papered over.
+- **Concurrent runaways head-of-line block the thread.** Measured: Dynamic
+  Workers are capped at **4 concurrent invocations per request**, and five
+  runaways plus one ordinary run queued into waves — the ordinary run took
+  **102 831 ms** while they were in flight and **122 ms** once they drained. The
+  Durable Object survived (boots unchanged), and `executionMode: "sequential"` on
+  `run_js` is what keeps one model's batch from causing this. It is now a second,
+  measured reason for that flag rather than only an ordering one.
+- **`scripts/code-check.ts` carries one stale assertion.** `every isolate
+  reported an empty env` expects `[]`, but feat-015 deliberately put one loopback
+  binding in `env` and `envKeys` reading exactly `["host"]` is feat-015's own
+  recorded requirement. It fails for a reason that is not a defect, and it was
+  left alone rather than quietly edited during feat-016 — fixing it belongs with
+  feat-014's acceptance.
 
 **Not a blocker — token spend.** feat-019 is 15 tasks × 2 arms × 3 model tiers =
 90 runs per sweep against GLM. The z.ai coding plan is generous enough that this
@@ -172,7 +183,18 @@ narrative is in `docs/history/sessions.md`.
     `./init.sh` was broken on purpose and observed to exit non-zero naming the
     problem. `cmd || echo "FAILED: …"` is the shape that caused this — it makes
     the command succeed. Do not reintroduce it, in the shell or anywhere else.
-11. **Nothing in this repo may reach outside it.** The tracker check used to
+11. **A Workers `Date.now()` is not a wall clock, and you cannot build a timeout
+    from it.** Measured: on runs the platform killed after ~34.5 s of real time,
+    the Durable Object's own clock advanced 8, 13, 15 and 530 ms. It advances
+    only on I/O. `SANDBOX_WALL_MS` is enforced with `AbortSignal.timeout` on the
+    fetch for this reason; `RunJsResult.elapsedMs` is the DO's own progress and
+    must not be differenced to bound anything.
+12. **The two execution limits compose, and neither alone is the guarantee.**
+    `cpuMs` is enforced by the runtime and is the only thing that can stop an
+    isolate that never yields. The wall clock is enforced here and stops the
+    *caller* waiting. `RunLimit.enforcedBy` carries which one fired, so nothing
+    reads as the stronger claim. Do not collapse them into one number.
+13. **Nothing in this repo may reach outside it.** The tracker check used to
     resolve to `../scripts/`, one directory above an unpublished root; for every
     clone and for CI it was simply absent, and the run stayed green. Checks live
     here or they do not exist.
@@ -180,7 +202,7 @@ narrative is in `docs/history/sessions.md`.
 ## Deployed state
 
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, version
-`e1569f29-1d2c-4881-8c9c-cb75b2a14432`. Secrets `AGENT_SHARED_SECRET` and
+`6a9f97c2-cde6-4d52-b14a-93ff69fb87be`. Secrets `AGENT_SHARED_SECRET` and
 `ZAI_API_KEY` are both set. Every route except `/health` needs
 `x-agent-secret: <AGENT_SHARED_SECRET>` — value in `.dev.vars`, never pasted into
 a terminal. On the `/ws` upgrade only, the same secret may be offered as the
@@ -199,6 +221,7 @@ Both previously exposed secrets — the z.ai key (session 2) and
 | what is in `docs/DECISIONS.md` | the generated index at the top of it |
 | one feature's pasted output | `docs/evidence/<feat-id>.md` |
 | a decision or a measurement | `docs/DECISIONS.md` |
+| a probe whose code was reverted | `docs/probes/` |
 | how a feature was built | `docs/history/sessions.md` |
 | what the system is meant to be | `docs/ARCHITECTURE.md`, `docs/PLAN.md` |
 

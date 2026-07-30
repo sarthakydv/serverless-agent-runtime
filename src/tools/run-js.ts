@@ -1,6 +1,7 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import type { RunJsResult } from "../code-mode";
+import { INCOMPLETE_PREFIX } from "./files";
 
 /**
  * `run_js` — the code-mode tool (feat-014).
@@ -66,6 +67,48 @@ import type { RunJsResult } from "../code-mode";
  * and the field that distinguishes them is one boolean deep inside it.
  */
 export const SANDBOX_ERROR_PREFIX = "SANDBOX ERROR:";
+
+/**
+ * Turn feat-016's `truncated` rows into the sentence that precedes the body.
+ *
+ * One sentence per cap reached, each naming what was cut, what the cap is and
+ * what was actually there — because "your output was truncated" tells a model to
+ * try again, and "you printed 5 000 lines and 200 came back" tells it what to
+ * change. The numbers are the whole value of the field.
+ */
+function describeCuts(details: RunJsResult): string {
+  return details.truncated
+    .map((cut) => {
+      switch (cut.what) {
+        case "result":
+          return (
+            `your returned value is ${cut.had} characters of JSON, over the ` +
+            `${cut.limit}-character limit, so it was NOT returned — ` +
+            "`resultPreview` is its first " +
+            `${cut.limit} characters and nothing more. Return a summary, or ` +
+            "write the whole thing to a file with ctx.fs.write and return the path."
+          );
+        case "log-lines":
+          return (
+            `you printed ${cut.had} console lines and only the first ` +
+            `${cut.limit} came back; the rest were dropped.`
+          );
+        case "log-line-chars":
+          return (
+            `at least one console line was ${cut.had} characters and was cut ` +
+            `to ${cut.limit}.`
+          );
+        case "response-bytes":
+          return (
+            `the sandbox's whole reply was over ${cut.limit} bytes and could ` +
+            "not be read."
+          );
+        default:
+          return "part of this result was cut.";
+      }
+    })
+    .join(" ");
+}
 
 /** Said when code ran cleanly but produced nothing anyone can read. */
 export const NO_OUTPUT_NOTE =
@@ -149,20 +192,45 @@ export function createRunJsTool(
       const visible = {
         ok: details.ok,
         ...("result" in details ? { result: details.result } : {}),
+        ...(details.resultPreview !== undefined
+          ? { resultPreview: details.resultPreview }
+          : {}),
         resultType: details.resultType,
         logs: details.logs,
         ...(details.hostLog.length > 0 ? { hostLog: details.hostLog } : {}),
         error: details.error,
         failedAt: details.failedAt,
+        // feat-016, and the pair is deliberate. `complete` is the boolean a
+        // model can branch on without reading anything else; `truncated` is only
+        // carried when there is something to say, so a complete result is not
+        // padded with an empty field to interpret.
+        complete: details.complete,
+        ...(details.truncated.length > 0 ? { truncated: details.truncated } : {}),
       };
       const body = JSON.stringify(visible);
+
+      // A run cut short by a cap still succeeded — the code was right, the
+      // output was too big — so it is not an error, but it must not read as a
+      // whole answer either. feat-013's device again, for the same reason
+      // `grep` uses it: the field that says so is one boolean deep inside a
+      // body that otherwise looks exactly like a complete one.
+      if (details.ok && !details.complete) {
+        return {
+          content: [
+            { type: "text", text: `${INCOMPLETE_PREFIX} ${describeCuts(details)}\n${body}` },
+          ],
+          details,
+        };
+      }
 
       if (!details.ok) {
         const error = details.error;
         const where =
-          details.failedAt === "load"
-            ? "your code could not be loaded"
-            : "your code threw";
+          details.failedAt === "limit"
+            ? "your code hit an execution limit"
+            : details.failedAt === "load"
+              ? "your code could not be loaded"
+              : "your code threw";
         return {
           content: [
             {

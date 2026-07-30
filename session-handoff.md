@@ -10,13 +10,13 @@ A coding agent that runs entirely in a Cloudflare Durable Object — no VM, no
 container — with a SQLite+R2 filesystem and model-written JS in per-request
 isolates instead of bash.
 
-**M0, M1 and M2 are complete; M3 is one feature from finished.** feat-001 →
-feat-015 are `done`. The agent loop runs in the DO, the conversation persists in
-its SQLite and survives both a restart and a real eviction, the filesystem routes
-inline or to R2 on a measured threshold, glob and grep are hand-written, seven
-file tools plus `run_js` are exposed to the model, and the sandbox reaches the
-host only through `ctx.fs` / `ctx.http` / `ctx.log` with the tenant id bound at
-DO construction.
+**M0, M1, M2 and M3 are complete.** feat-001 → feat-016 are `done`. The agent
+loop runs in the DO, the conversation persists in its SQLite and survives both a
+restart and a real eviction, the filesystem routes inline or to R2 on a measured
+threshold, glob and grep are hand-written, seven file tools plus `run_js` are
+exposed to the model, the sandbox reaches the host only through `ctx.fs` /
+`ctx.http` / `ctx.log` with the tenant id bound at DO construction, and every
+execution is bounded in CPU, in wall clock and in output size.
 
 **Branch:** `main`, committed. **Nothing is `in-progress`.**
 
@@ -39,7 +39,8 @@ DO construction.
 | feat-013 File tool surface | **done** | `docs/evidence/feat-013.md` |
 | feat-014 `run_js` through the Worker Loader | **done** | `docs/evidence/feat-014.md` |
 | feat-015 Capability stubs + tenant binding | **done** | `docs/evidence/feat-015.md` |
-| **feat-016 Execution limits** | **next** | — |
+| feat-016 Execution limits | **done** | `docs/evidence/feat-016.md` |
+| **feat-017 Eval harness** | **next** | — |
 
 ## Startup
 
@@ -54,56 +55,60 @@ DO construction.
 
 Nothing is outstanding on billing — Workers Paid is in place and M0 is closed.
 
-### The harness (session 15, no feature work)
+### The harness
 
 `./init.sh` runs `bun install`, `typecheck`, `lint`, `bun test`,
 `scripts/check-feature-list.ts` and `scripts/decisions-index.ts --check`, counts
 failures, and exits 1 naming each. Every gate was broken on purpose and seen to
-fail before being restored.
+fail before being restored — feat-016's new gates included.
 
 - **`bun run lint` is Biome 2.5.6**, covering `scripts/` as well as `src/` and
-  `test/` — `tsconfig.json` includes only the latter two, so `scripts/` was
-  unchecked by anything until now. Rules disabled and why: `docs/DECISIONS.md`,
-  2026-07-31. The gate is `--error-on-warnings`; Biome exits 0 on warnings
-  otherwise.
+  `test/`. The gate is `--error-on-warnings`; Biome exits 0 on warnings
+  otherwise. Rules disabled and why: `docs/DECISIONS.md`, 2026-07-31.
 - **`docs/DECISIONS.md`'s index is generated.** Append, then
   `bun run decisions-index`, or the next `./init.sh` fails. Never hand-edit
   between the `INDEX:BEGIN`/`INDEX:END` markers.
 - **`.github/workflows/ci.yml` exists and has never run** — nothing is pushed.
-  It runs only what passes with no `.dev.vars`, no Cloudflare account and no
-  network; its header comment lists what is therefore excluded.
-- **Everything the harness needs is inside this repo now.** Do not reach outside
-  it again.
+- **Everything the harness needs is inside this repo.** Do not reach outside it.
 
-## Recommended next step — feat-016 (execution limits)
+## Recommended next step — feat-017 (eval harness)
 
-The only thing left in M3 and the last thing feat-017 is waiting on.
+M3 is closed and M4 begins. `evals/tasks/*.json`: seed files, prompt,
+programmatic checker; a runner that spins a fresh thread per task and records
+pass/fail, tokens and wall-clock. **Check:** `bun run evals` prints a results
+table.
 
-There is **no wall-clock timeout, no output size cap and no cap on captured logs**
-on `run_js`, and **an infinite loop in model-written code has never been tried.**
-feat-015 widened that gap: `ctx.fs.write` takes a string of any length, so a
-sandbox that provably cannot read another tenant's file can still spill unbounded
-bytes to R2, and `ctx.fs.read` can pull a large file back through RPC into the
-DO's memory. Both are stated as feat-015's limits in `docs/DECISIONS.md` rather
-than papered over.
+**One thing feat-016 hands it that a checker can get wrong.** Every `run_js`
+result now carries `complete`, `truncated` and `limit`. A run that hit an output
+cap is `ok: true, complete: false` — successful *and* partial. A checker reading
+only `ok` scores a truncated answer as a clean pass. `usage` already rides on
+every `done` event; tokens per task are an eval result, not an accounting line,
+and there is no dollar figure.
 
-`WorkerStubEntrypointOptions.limits` (`cpuMs`, `subRequests`) and
-`WorkerLoaderWorkerCode.limits` exist in `@cloudflare/workers-types`. **Whether
-they behave as documented is a measurement, not a reading** — that is this repo's
-standing rule and feat-015 is the reason for it (the documented `env: {fs, http,
-log}` shape does not work; the measured one does).
+## What feat-016 measured, and what it deliberately does not claim
 
-Drive it through `POST /thread/:id/run`: it runs the sandbox with no model in the
-loop, so an infinite loop can be measured before it is put in front of a model,
-and it costs zero model tokens. `scripts/sandbox-probe.ts` and
-`scripts/isolation-probe.ts` are both patterns for that.
+Two entries in `docs/DECISIONS.md`, verbatim output in
+`docs/evidence/feat-016.md`, and the pre-feature baseline scripts preserved in
+`docs/probes/feat-016-baseline-probe.md` because the deployment they ran against
+is gone.
 
-**Free evidence to collect while in there.** `ctx.log` writes a row in the DO's
-SQLite *before the call returns*, where `console.log` only survives if the isolate
-lives long enough to return a response. Nothing kills an isolate mid-run today, so
-that distinction has no consequence — feat-016 is what makes it real. When a
-timeout kills a run, `hostLog` should still carry the lines and the in-isolate
-`logs` should not.
+- **The sandbox was never unbounded.** Cloudflare already killed
+  `while (true) {}` with a verbatim `Worker exceeded CPU time limit.` at ~34.5 s
+  and the DO already survived it. `limits: { cpuMs: 5000 }` tightens and names
+  that bound rather than creating one — the feature is thinner than planned and
+  says so instead of adding a layer to look thorough.
+- **A loop that yields was not bounded at all**: it ran past 240 013 ms
+  untouched. That gap is what `SANDBOX_WALL_MS = 20 000` closes. Without the
+  second measurement the first supports the wrong conclusion.
+- **"Terminated, not abandoned" is a claim about effect, and is stated as one.**
+  The sandbox wrote a counter on every pass; after the deadline fired it read
+  `7477`, and twenty seconds later still `7477`. That proves the isolate stopped
+  affecting the system. It does **not** prove V8 reclaimed it — not observable
+  from the caller, not claimed. It need not be: `cpuMs` bounds the isolate's CPU
+  independently, so the worst an abandoned isolate reaches is 5 000 ms.
+- **`failedAt: "load"` was wrong on every runaway** before this: the platform's
+  error lands in the same `catch` as an unparseable module, so a model whose code
+  had run for thirty-four seconds was told it could not be loaded.
 
 ## Do not unpick
 
@@ -130,6 +135,16 @@ timeout kills a run, `hostLog` should still carry the lines and the in-isolate
 8. **The path cap and the spillover threshold.** `src/fs/limits.ts` carries
    feat-009's provenance beside the constant. Do not re-pick either.
 9. **No substitute for the Worker Loader**, at any point, for any reason.
+10. **The two execution limits are a pair, not a number.** `cpuMs` is enforced by
+    the runtime and is the only thing that can stop an isolate that never yields;
+    the wall clock is enforced in the DO and stops the *caller* waiting.
+    `RunLimit.enforcedBy` carries which fired so nothing reads as the stronger
+    claim. Do not collapse them, and do not re-implement the wall clock by
+    differencing `Date.now()` — see the trap below.
+11. **`run_js`'s `complete` is feat-012's `complete`, deliberately.** Same word,
+    same rule (`truncated.length === 0`), same `INCOMPLETE RESULT:` prefix as
+    feat-013's file tools. One convention in this repository for "you are looking
+    at a subset of the truth", not two.
 
 ## Traps carried forward
 
@@ -148,6 +163,16 @@ timeout kills a run, `hostLog` should still carry the lines and the in-isolate
   tenant-rebind attack as succeeding, and both times the probe was wrong. A
   broken attack looks exactly like a working one. Both are recorded rather than
   quietly fixed.
+- **A Workers `Date.now()` is not a wall clock.** It advances only on I/O: on
+  runs the platform killed after ~34.5 s of real time, the DO's own clock moved
+  8, 13, 15 and 530 ms. A timeout built by differencing it would fire on exactly
+  the runs it exists for, which is to say never. `RunJsResult.elapsedMs` is the
+  DO's own progress and must not be differenced to bound anything.
+- **Dynamic Workers are capped at 4 concurrent invocations per request**,
+  verbatim in `docs/DECISIONS.md`. Five concurrent runaways plus one ordinary run
+  queued into waves and the ordinary run took 102 831 ms; it took 122 ms once
+  they drained. The DO survived. This is a second, measured reason for
+  `executionMode: "sequential"` on `run_js` beyond ordering.
 - **Do not answer a platform question from documentation.** Measure it.
 - **A check that has never failed is not known to work.** `./init.sh` was green
   for fourteen sessions while three of its checks were structurally incapable of
@@ -161,7 +186,7 @@ timeout kills a run, `hostLog` should still carry the lines and the in-isolate
 ## Deployed state
 
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, version
-`e1569f29-1d2c-4881-8c9c-cb75b2a14432`. Every route except `/health` needs
+`6a9f97c2-cde6-4d52-b14a-93ff69fb87be`. Every route except `/health` needs
 `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on the `/ws`
 upgrade only, the same secret offered as the subprotocol
 `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
@@ -183,6 +208,7 @@ They are not a ritual, and several spend model tokens.
 | `bun scripts/sandbox-probe.ts <host>` | no | you change the isolate harness |
 | `bun scripts/tool-check.ts <host>` | **yes** | you change the tool surface |
 | `bun scripts/code-check.ts <host>` | **yes** | you change `run_js` |
+| `bun scripts/limits-probe.ts <host>` | no | you change `src/exec-limits.ts` or the limit paths in `runCode` |
 | `bun scripts/ctx-fs-turn.ts <host>` | **yes** | the `run_js` description changes |
 | `scripts/resume-demo.ts`, `scripts/eviction-probe.ts` | resume-demo yes | you change the resume path |
 
@@ -201,6 +227,13 @@ and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 - **The demo recording is human-only work** and belongs to feat-021.
 - **Untested and stated as untested:** fan-out under hibernation, a large replay,
   concurrent writers on one path.
+- **`ctx.fs` is still unbounded in bytes.** feat-016 bounds time and output, not
+  storage: the liveness probe wrote 7 477 times in 20 s and nothing capped it.
+- **`scripts/code-check.ts` has one stale assertion** — `every isolate reported
+  an empty env` expects `[]`, but feat-015 deliberately put one loopback binding
+  there and `["host"]` is feat-015's own recorded requirement. It fails for a
+  reason that is not a defect. Left alone during feat-016 rather than quietly
+  edited; it belongs with feat-014's acceptance.
 
 **Token spend is tracked, not a risk.** feat-019's 90 runs per sweep against GLM
 do not gate anything — the z.ai coding plan is generous, so do not scope work
