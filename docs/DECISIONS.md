@@ -25,8 +25,10 @@ Format:
 - [ ] End-to-end turn latency (T4.3)
 - [ ] Pass rates: constrained vs open-ended, per model tier (T4.3)
 - [ ] Adversarial isolation test result (T4.4)
-- [ ] Whether provider SSE reaches a **deployed** Worker in ~16 KB blocks the
+- [x] Whether provider SSE reaches a **deployed** Worker in ~16 KB blocks the
       way it does under local `wrangler dev` (feat-005 finding; gates T1.3/T1.4)
+      — **it does not.** Deployed: ~201 B per read, ~125 ms apart, token
+      granularity. Local-only artifact. feat-007/feat-008 designs hold.
 - [ ] GLM token spend per eval run — the z.ai coding plan publishes no per-token
       rates, so `src/model.ts` carries `cost: 0` and cost must be measured some
       other way (T4.1)
@@ -542,3 +544,250 @@ also appears in the first GATE entry above, where the *temporary preview
 account's* control Worker returned `1042`/`1104`/`1101` persistently. Whether
 the two share a cause is unknown and not worth asserting — that one never
 stopped, this one stopped after a single request.
+
+## 2026-07-30 — ✅ RESOLVED: the ~16 KB SSE blocking is an artifact of local `wrangler dev` and does NOT reproduce deployed (feat-005 finding, gates feat-007/feat-008)
+
+**The question.** The feat-005 entry above found that z.ai's SSE body reached the
+Worker in ~16 KB blocks (15506 / 15946 / 16074 bytes, ~7 s apart) under local
+`wrangler dev`, so every text delta in a short turn arrived in the same
+millisecond. It recorded, correctly, that whether this reproduced on a
+**deployed** Worker was untested and untestable — feat-003's billing gate blocked
+deploying the stack — and that feat-007's incremental rendering and feat-008's
+resumable-stream demo both depended on the answer. feat-003 is now `done`, so the
+measurement was owed and has been taken.
+
+**Ran:** a temporary `POST /probe/sse/(worker|do)` route (`src/probe.ts`, commit
+`36cf911`, reverted in `1ad3e08`) that raw-`fetch`es
+`api.z.ai/api/coding/paas/v4/chat/completions` with `stream: true` and records
+every `reader.read()` arrival offset and byte length, grouping into blocks on a
+50 ms gap — **the same threshold the local measurement used**. Deliberately not
+routed through `streamFn` or the agent loop: the earlier measurements already
+cleared every layer above the raw fetch, and reintroducing pi would reintroduce
+the ruled-out variables.
+
+Identical request body in every run, `glm-4.7`, `max_tokens: 4096`:
+
+```
+{"prompt":"Output the integers from 1 to 400, one per line, with no commentary, no code block, and no summary.","model":"glm-4.7","maxTokens":4096}
+```
+
+**This is a same-code paired comparison, not deployed-now against
+local-last-week.** The local numbers below were re-taken in this session with the
+same probe build, because "new code deployed vs old finding local" would not have
+isolated the environment.
+
+**Got:**
+
+| Run | Site | Blocks | Chunks | Bytes | Median block | Largest block | Median inter-block gap |
+|---|---|---|---|---|---|---|---|
+| local | Worker | **3** | 364 | 39563 | **15483 B** | 15915 B | 11216 ms |
+| local | Durable Object | **3** | 320 | 34521 | **15471 B** | 15904 B | 9258 ms |
+| deployed | Worker | **116** | 247 | 30387 | **201 B** | 1405 B | 128 ms |
+| deployed | Worker (repeat) | **105** | 229 | 31304 | **202 B** | 1990 B | 115 ms |
+| deployed | Durable Object | **157** | 315 | 32811 | **201 B** | 766 B | 126 ms |
+| deployed | Durable Object (repeat) | **191** | 385 | 40372 | **201 B** | 771 B | 166 ms |
+
+Blocks ≥ 8 KB: **2–3 in each local run, zero in all four deployed runs.**
+
+The local shape, reproducing the original finding almost exactly:
+
+```
+local, from the Worker
+  12214 ms ..  12216 ms   126 chunks    15483 bytes
+  23432 ms ..  23436 ms   157 chunks    15915 bytes
+  28973 ms ..  28974 ms    81 chunks     8165 bytes
+```
+
+The deployed shape, same code, same prompt (first 8 of 116 blocks):
+
+```
+deployed, from the Worker
+   3305 ms ..   3305 ms     1 chunks      200 bytes
+   3491 ms ..   3491 ms     2 chunks      235 bytes
+   3673 ms ..   3673 ms     2 chunks      219 bytes
+   3798 ms ..   3798 ms     2 chunks      221 bytes
+   3983 ms ..   3983 ms     2 chunks      222 bytes
+   4112 ms ..   4112 ms     2 chunks      217 bytes
+   4780 ms ..   4780 ms     2 chunks     1087 bytes
+   4864 ms ..   4864 ms     2 chunks      219 bytes
+```
+
+**The consequence, measured end to end through the real agent loop.** The same
+prompt through `POST /thread/:id/chat`, whose deltas are what feat-007 has to
+render, timestamped per NDJSON line as they arrive at the client:
+
+| | deployed | local `wrangler dev` |
+|---|---|---|
+| text deltas | 101 | 101 |
+| **distinct arrival timestamps** | **76** | **12** |
+| first delta → last delta | **5870 ms** | 668 ms |
+| median gap between distinct arrivals | 4 ms | 1 ms |
+
+Local put 100 of 101 deltas into a single 3 ms burst at 5218–5221 ms — that is
+the feat-005 caveat, reproduced. Deployed spread the same 101 deltas across 76
+distinct moments over 5.9 seconds.
+
+**Concluded — plainly, and this is the answer feat-007 and feat-008 were waiting
+on:**
+
+- **The ~16 KB block granularity does NOT reproduce on a deployed Worker.** It
+  was an artifact of local `wrangler dev`, in the layer the feat-005 entry named
+  but could not localise further: the outbound HTTPS connection to z.ai *as seen
+  from inside local `workerd`*. On real Cloudflare infrastructure the provider's
+  SSE body arrives at ~201 bytes per read, roughly every 125 ms — that is one SSE
+  event per read, i.e. token granularity.
+- **feat-007's and feat-008's design holds.** Tokens really do trickle out of a
+  deployed Worker, so incremental rendering in a bare HTML client is achievable
+  from the actual stream, and feat-008's resume/replay has genuine partial
+  content to resume from. **No redesign is needed and no faked chunking is
+  needed** — which matters, because chunking a finished string on a timer would
+  have made the feat-008 demo a lie about where tokens come from.
+- **What this does not say.** It does not say local dev is broken in general, and
+  it does not identify the mechanism inside local `workerd` that coalesces the
+  body — that was not measured and is not claimed. It also does not promise this
+  granularity under load, from other colos, or for other providers; n=4 deployed
+  runs from one client location, all `glm-4.7`.
+- **Practical note for the rest of M1:** streaming behaviour must be checked
+  deployed, not locally. Local `wrangler dev` makes a correct incremental stream
+  *look* batched, so it will read as a feat-007 bug that is not there.
+
+**Outlier, recorded rather than dropped:** deployed DO run 1 had a
+time-to-first-chunk of **67737 ms** — 67.7 s of silence, then a normal 126 ms
+median cadence for the rest of the stream. The other three deployed runs had
+TTFBs of 3305 / 3069 / 2397 ms. This looks like provider-side queueing before
+generation starts, not a buffering effect, since the cadence after the first
+chunk was unremarkable. Not investigated; it is a latency observation, and T4.3
+owns latency.
+
+**Token spend for this measurement** (z.ai reports usage per stream when
+`stream_options: {include_usage: true}` is sent, which the coding endpoint does
+honour):
+
+| Run | Prompt | Completion | of which reasoning | Total |
+|---|---|---|---|---|
+| local, Worker | 31 | 1408 | 457 | 1439 |
+| local, DO | 31 | 1208 | 257 | 1239 |
+| deployed, Worker | 31 | 1122 | 171 | 1153 |
+| deployed, Worker (repeat) | 31 | 1109 | 158 | 1140 |
+| deployed, DO | 31 | 1176 | 225 | 1207 |
+| deployed, DO (repeat) | 31 | 1384 | 433 | 1415 |
+| **Total, 6 recorded probe runs** | **186** | **7407** | **1701** | **7593** |
+
+Plus, not captured: **one aborted deployed DO run** (the client hit a 2-minute
+timeout mid-stream; the request had already been issued, so its tokens were
+almost certainly spent) and **two `/chat` turns** for the delta-timing table.
+`/chat` usage is not in the table because **the `WireEvent` protocol does not
+carry usage** — pi's final assistant message has a `usage` field and `src/wire.ts`
+drops it. On the order of ~1.2 k completion tokens each, judging by the recorded
+runs, but that is an inference from the six measured runs and not a reading.
+
+No dollar figure: the z.ai coding plan publishes no per-token rates, which is the
+same reason `src/model.ts` carries `cost: 0`. Tokens are recorded so a rate can
+be applied later.
+
+**Action this hands to feat-017:** `src/wire.ts` should carry `usage` on the
+`done` event. The measurement above could not account for its own `/chat` spend,
+and feat-017 has to account for 90 runs.
+
+## 2026-07-30 — Shared-secret gate on the deployed Worker (prerequisite for the measurement above)
+
+**Why it was needed before, not after.** Taking the measurement required
+`wrangler secret put ZAI_API_KEY`. The Worker is on a public `workers.dev`
+subdomain, so that one command would have turned `POST /thread/:id/chat` into an
+unauthenticated, token-spending endpoint reachable by anyone who guessed the
+hostname. `/spike` is the same exposure in Cloudflare billing rather than z.ai
+tokens: `LOADER.get(null, …)` creates a **billable** Dynamic Worker per call
+(1,000 unique/mo included, then $0.002 each per day).
+
+**Built:** `src/auth.ts` — one shared secret in an `x-agent-secret` header,
+checked in the Worker's `fetch` before any route runs. Everything except
+`/health` is gated. `/health` stays open because it is a fixed JSON literal that
+instantiates no Durable Object and spends nothing.
+
+`checkAuth` **fails closed**: an absent or empty `AGENT_SHARED_SECRET` returns
+503 and refuses the route, rather than falling through to allow. Getting that
+branch backwards would silently reopen the exact hole the module exists to
+close, so it is unit-tested. 401 means a bad caller; 503 means a misconfigured
+deployment. The comparison is constant-time — the length is allowed to leak, the
+byte pattern is not.
+
+This is explicitly **not** the start of an auth system; auth is out of scope per
+AGENTS.md. It is the cheapest thing that closes the hole, and feat-008 needs some
+deployed gate regardless, because the resumable-stream demo has to run against a
+deployed URL.
+
+**Ordering, which is the part that actually protected anything:**
+
+1. `wrangler secret put AGENT_SHARED_SECRET` — on the *old*, ungated code, which
+   had no `ZAI_API_KEY` and so had nothing to spend.
+2. `wrangler deploy` the gate. Version `35159ba0-9b9c-48b7-8fe3-437637ae358d`.
+3. Confirm the gate is closed — **before** the key existed.
+4. `wrangler secret put ZAI_API_KEY`.
+
+At no point did a version exist that had both a working API key and no gate.
+
+**Got, step 3:**
+
+```
+$ for i in $(seq 1 20); do curl -s -o /dev/null -w '%{http_code} ' -X POST $U/thread/feat003/spike; done
+401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401 401
+$ ... /thread/x/chat        (10x, no header)  -> 401 x10
+$ ... /probe/sse/worker     (10x, no header)  -> 401 x10
+$ ... /health               (no header)       -> 200 {"ok":true}
+$ ... /thread/feat003/spike (with header)     -> 200, "hello from an isolate", envKeys: []
+$ ... /thread/x/chat        (with header, before ZAI_API_KEY existed)
+{"error":"ZAI_API_KEY is not configured"}
+```
+
+**Measured incidentally — deploys do not take effect atomically.** In the first
+~3 minutes after `wrangler deploy`, unauthenticated `/spike` returned 200 on
+roughly 1 request in 6 while the rest returned 401, even though
+`wrangler deployments list` reported the new version at 100%:
+
+```
+try 1: 401   try 2: 401   try 3: 200 (old, ungated version)   try 4: 401   try 5: 401
+```
+
+It settled to 401 on 40/40 requests a few minutes later. **Concluded: there is an
+edge propagation window during which the previous version still serves some
+share of traffic.** This is why the secret went on before the gate deployed and
+the key went on after the gate was confirmed — had the order been "deploy gate,
+immediately add key", that window would have been a live unauthenticated
+token-spending endpoint. Worth remembering for feat-008, which will deploy
+repeatedly.
+
+**Left in place deliberately:** `AGENT_SHARED_SECRET` and `ZAI_API_KEY` remain on
+the deployed Worker, and `/chat` remains deployed **behind the gate**. feat-008
+needs both. The probe route was removed. There is no open endpoint.
+
+## 2026-07-30 — Incidental: the feat-005 agent loop runs on the deployed Worker, tool call included
+
+**Not a feature's acceptance check** — feat-005's check was local and already
+passed. Recorded because the evidence appeared for free while verifying the
+post-measurement cleanup, and it closes a question the handoff had open
+(*"unverified: whether the feat-005 → feat-008 chain would deploy"* — on the paid
+plan, the loop half of it does).
+
+**Ran:** after removing the probe route and redeploying (version
+`e1bfa0b8-a98c-49d1-9114-fe0072986f93`), against the deployed URL with the shared
+secret:
+
+```
+$ curl -sN -X POST -H "x-agent-secret: …" \
+    -d '{"prompt":"Use the echo tool to echo exactly: post-measurement cleanup check","model":"glm-4.7"}' \
+    …/thread/cleanup-check/chat
+…
+{"type":"text","delta":"sThread: 1"}
+{"type":"done","text":"Echoed text: \"post-measurement cleanup check\" | echoCallsInThisThread: 1","echoCalls":1,"stopReason":"stop"}
+```
+
+**Concluded:** the agent loop, the provider call, and the `echo` tool round-trip
+all work from a deployed Durable Object, and `echoCallsInThisThread: 1` came out
+of the deployed DO's own SQLite — a number the model cannot see or guess, on a
+fresh thread. The `10 ms CPU per invocation` worry in the handoff was a *free
+plan* concern and is now moot; it was never tested on the free plan and still has
+not been.
+
+**Still open:** feat-006's transcript persistence, feat-007's WebSocket, and
+feat-008's hibernation are all unbuilt. This says the loop deploys, not that M1
+is finished.
