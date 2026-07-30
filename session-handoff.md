@@ -159,11 +159,15 @@ They are not a ritual, and several spend model tokens.
 
 ## Open risks
 
-- **The real cost risk is not Cloudflare.** feat-019 is 90 runs per sweep against
-  GLM, unmeasured; the coding plan publishes no rates. feat-017 must record actual
-  spend first.
 - **feat-020 is owed.** Every isolation attack so far was written by the same hand
   as the defence.
 - **The demo recording is human-only work** and belongs to feat-021.
 - **Untested and stated as untested:** fan-out under hibernation, a large replay,
   concurrent writers on one path.
+
+**Token spend is tracked, not a risk.** feat-019's 90 runs per sweep against GLM
+do not gate anything — the z.ai coding plan is generous, so do not scope work
+down to save tokens. Keep **recording** spend anyway: tokens per task are an eval
+result, not an accounting line, and feat-017's runner is where it lands. `usage`
+already rides on every `done` event. No dollar figure — the coding plan publishes
+no per-token rates, and a zero would read as a measured zero.

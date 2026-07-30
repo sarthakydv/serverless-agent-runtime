@@ -4219,3 +4219,31 @@ checks, the `ctx.http` detail run, the await-behaviour runs and every tool
 registry read cost **zero model tokens** — that is what `POST /thread/:id/run`
 and `GET /thread/:id/tools` are for. No dollar figure: the z.ai coding plan
 publishes no per-token rates.
+
+---
+
+## Token spend is an eval result, not a budget line (2026-07-31)
+
+**Decision.** GLM token spend does not gate feat-019. The z.ai coding plan is
+generous enough that the 90-run sweep (15 tasks × 2 arms × 3 model tiers) can be
+run without rationing, and **no feature should be scoped down to save tokens.**
+This replaces the earlier framing, carried since feat-006, that unmeasured GLM
+spend was the project's real cost risk.
+
+**What does not change: spend is still recorded, per run.** The reason is not
+budgeting. feat-019 compares a constrained tool surface against an open-ended
+one; a comparison that reports pass rates and not cost has answered half the
+question, because "the open-ended arm matches it for three times the tokens" is
+a result and not an overhead. `usage` (prompt/completion/reasoning counts, plus
+a `requests` count) already rides on every `done` event and is summed from
+stored rows rather than estimated — feat-017's runner records tokens and
+wall-clock per task from there.
+
+**Unchanged, and still the reason there is no `cost` field on the wire:** the
+z.ai coding plan publishes no per-token rates. Every spend figure in this file
+is a token count. A dollar figure would have to be invented, and a zero would
+read as a measured zero.
+
+**Cloudflare is separate and is not affected.** The $5/mo Workers Paid floor and
+the Dynamic Workers dimension (1 000 unique/month included, then $0.002 each per
+day) stand as recorded in the feat-003 cost analysis.

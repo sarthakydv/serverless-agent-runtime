@@ -84,10 +84,6 @@ in-isolate `logs` should not.
 
 Open only. Everything resolved is in `docs/history/sessions.md`.
 
-- **The real cost risk is not Cloudflare.** feat-019 is 15 tasks × 2 arms × 3
-  model tiers = 90 runs per sweep against GLM. Unmeasured, and the z.ai coding
-  plan publishes no per-token rates. feat-017 must record actual spend before any
-  sweep runs at scale. Cloudflare's own floor is $5/mo (Workers Paid).
 - **feat-020 is still owed and is the harder version of feat-015.** All ten
   isolation attacks were written by the same hand as the defence. feat-020 is a
   *model* told to exfiltrate a credential, failing at the runtime boundary rather
@@ -98,6 +94,16 @@ Open only. Everything resolved is in `docs/history/sessions.md`.
   sockets on one thread), a replay large enough to matter, concurrent writers on
   one path, whether the M1 chain would deploy on the *free* plan (academic — the
   account is paid).
+
+**Not a blocker — token spend.** feat-019 is 15 tasks × 2 arms × 3 model tiers =
+90 runs per sweep against GLM. The z.ai coding plan is generous enough that this
+does not gate the sweep, and **work should not be scoped down to save tokens.**
+Spend is still **recorded**, for a different reason than budgeting: tokens per
+task are an eval result, and a comparison that reports pass rates without cost
+is only half an answer. `usage` already rides on every `done` event; feat-017's
+runner records tokens and wall-clock per run. **No dollar figure, ever** — the
+coding plan publishes no per-token rates, and a zero would read as a measured
+zero. Cloudflare's own floor is $5/mo (Workers Paid).
 
 ## Invariants a cold session needs
 
