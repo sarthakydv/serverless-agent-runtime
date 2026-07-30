@@ -2,11 +2,11 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-31 (session 10)
-**Active Feature:** none — feat-012 closed. **M0 + M1 done; M2 four of five.**
-**Next Feature:** feat-013 (file tool surface) — its two remaining dependencies,
-feat-011 and feat-012, are both done. It is the first thing that shows glob and
-grep to a model, and it owes an honest tool count in `docs/DECISIONS.md`.
+**Last Updated:** 2026-07-31 (session 11)
+**Active Feature:** none — feat-013 closed. **M0, M1 and M2 are all done.**
+**Next Feature:** feat-014 (`run_js` through the Worker Loader) — its
+dependencies feat-003 and feat-013 are both done. M3 starts there, and it is
+where the isolate stops being a spike and starts being code mode.
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -193,6 +193,36 @@ grep to a model, and it owes an honest tool count in `docs/DECISIONS.md`.
       20 000-pair differential test against `RegExp` as an oracle. Zero model
       tokens.
 
+- [x] **feat-013 — the file tool surface, and the first time a model touches
+      any of this.** `src/tools/files.ts` is seven tools — `read_file`,
+      `write_file`, `edit_file`, `list_dir`, `glob`, `grep`, `delete_path` —
+      over the one `FileStore` the DO built with its own tenant id.
+      **The count is 8 total = 7 file + `echo`**, and it is *read out of the
+      deployed Worker* through `GET /thread/:id/tools` rather than written down;
+      `describeTools()` describes the same array the turn is constructed with.
+      `echo` stays because feat-005's and feat-006's evidence still reads
+      `echoCalls`, and deleting earlier evidence to round a count to eight is
+      the failure this project exists to avoid. What this layer adds that
+      `src/fs/` deliberately does not: the caps feat-011 refused to add
+      (reported, never silent), the refusals a library would not make (a
+      non-empty directory needs `recursive: true`; an ambiguous `edit_file`
+      changes nothing and names the lines; a non-UTF-8 file cannot be edited
+      because writing the decoded string back would corrupt it), and
+      `complete` on every result with an `INCOMPLETE RESULT:` sentence in front
+      of the JSON when it is false. **Two things were measured rather than
+      assumed.** (1) glm-4.7 emits a whole plan as **one batch of seven tool
+      calls**, and pi runs a batch under `Promise.all` — the first deployed run
+      was seven concurrent mutations of one filesystem with the results coming
+      back in an unrelated order, so all seven tools now declare
+      `executionMode: "sequential"` and the fixed version shows each call
+      followed by its own result in the model's order. (2) A real model acts on
+      `complete: false`: handed a capped grep it answered *"No, because the grep
+      result shows complete: false and stoppedBy indicates it stopped at the
+      5-match limit."* Acceptance ran four times, 10/10 checks each, ground
+      truth taken from the `write_file` arguments the DO executed rather than
+      from anything the model said. `test/tools.test.ts`: **54 pass / 0 fail /
+      356 expect()**; whole suite 230 / 0 / 1012.
+
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
       with this project is Dynamic Workers (1,000 unique/mo included, then
@@ -202,29 +232,39 @@ grep to a model, and it owes an honest tool count in `docs/DECISIONS.md`.
 
 ### What's In Progress
 
-- Nothing. feat-012 closed; no feature is `in-progress`.
+- Nothing. feat-013 closed; no feature is `in-progress`.
 
 ### What's Next
 
-1. **feat-013 (file tool surface)** — expose `read_file`, `write_file`,
-   `edit_file`, `list_dir`, `glob`, `grep`, `delete_path` to the model with
-   schemas and descriptions, and **count them honestly** in
-   `docs/DECISIONS.md`. Two things feat-012 hands it deliberately:
-   `GrepResult.complete` is a boolean the *model* must be shown, not one the
-   tool layer quietly swallows; and the caps (`limit`, `maxFileBytes`,
-   `maxTotalBytes`) are ceilings a caller may lower and cannot raise, which is
-   the right shape for options a model gets to fill in.
-2. **feat-013 is also the first time a model sees either matcher.** Whether the
-   glob syntax and the regex subset are the ones a model actually writes — or
-   whether it reaches for lookahead, `!(…)`, or expects `*.ts` to recurse — is
-   an open question, and a real answer there is an argument for changing the
-   contract, made there and recorded in `docs/DECISIONS.md`.
-3. **Verify deployed, not locally.** Unchanged and still the one process trap.
-   feat-009 is the latest example: it was taken deployed precisely because
-   local SQLite limits are not guaranteed to match production. The 10 s
-   eviction probe (feat-008) is the other. Neither feat-011 nor feat-012 has
-   ever run on workerd.
-4. **The demo recording is outstanding and is not an agent's job.** feat-021
+1. **feat-014 (`run_js` through the Worker Loader)** — M3. feat-003 proved the
+   binding works deployed with `envKeys: []`; feat-013 proved the model can
+   drive the filesystem through tools. feat-014 is where model-written
+   TypeScript runs in a fresh isolate per call and gets a result back.
+2. **Carry forward from feat-013, and do not re-learn it:** a model emits a
+   whole plan as **one batch of tool calls**, and pi's loop runs a batch
+   concurrently unless a tool declares `executionMode: "sequential"`. Every
+   file tool declares it. Anything feat-014 adds that touches the filesystem —
+   `run_js` itself, or any capability stub that writes — must declare it too,
+   or it will interleave with the file tools in the same batch.
+3. **The tool descriptions are a first draft and have never been iterated.**
+   glm-4.7 drove all seven without a single tool error across six deployed
+   turns, and wrote `camelCase` parameters correctly. That is a smoke test on
+   one model, not evidence the contract is right. If feat-018's suite shows a
+   model reaching for glob syntax this refuses, or writing `case_insensitive`,
+   that is an argument for changing the contract **on purpose** — recorded in
+   `docs/DECISIONS.md`, not patched quietly.
+4. **`done.text` is the last assistant message, not the turn.** Any turn with a
+   tool call has at least two assistant messages, so a client accumulating text
+   deltas across the whole turn will not match `done.text` — 355 chars against
+   323 in feat-013's exercise, the difference being exactly the preamble that
+   preceded the tool calls. feat-007's and feat-008's byte-identical results
+   were on single-message turns and stand as made. **feat-021's demo recording
+   needs to know this**, because a tool-using turn will look like a mismatch.
+5. **Verify deployed, not locally.** Unchanged and still the one process trap.
+   feat-013 discharged the standing caveat on feat-011 and feat-012 — glob and
+   grep have now run on workerd — and it found the batching race only because
+   it ran there.
+6. **The demo recording is outstanding and is not an agent's job.** feat-021
    owns it. `public/client.html` is ready for it (cursor + rendered text persist
    in `localStorage` per thread; the secret is deliberately not persisted).
 
@@ -311,6 +351,21 @@ grep to a model, and it owes an honest tool count in `docs/DECISIONS.md`.
 - **No substitute for the Worker Loader.** `eval()` / `new Function()` were not
   used to route around the gate. They would have made the deploy succeed while
   making the architecture claim false, which AGENTS.md rules out explicitly.
+
+## Files Modified — session 11 (feat-013)
+
+- Added: `src/tools/files.ts` (the seven tools), `src/tools/index.ts` (the
+  registry and `describeTools`), `test/tools.test.ts` (54 tests),
+  `scripts/tool-check.ts` (the acceptance check, driven from outside).
+- Updated: `src/agent-thread.ts` (the tools are built per turn and the system
+  prompt describes the filesystem; new `tools()` RPC), `src/routes.ts` +
+  `src/index.ts` (`GET /thread/:id/tools`), `test/routes.test.ts`,
+  `docs/ARCHITECTURE.md` (the tool table, now with the three surface-wide
+  properties), `docs/DECISIONS.md` (the feat-013 entry — the count, the
+  batching race, the `complete: false` probe), `feature_list.json`,
+  `progress.md`, `session-handoff.md`.
+- No dependencies added. Deployed twice: `09ffc7fe-…` (raced) and
+  `9aae53e6-…` (sequential, shipped).
 
 ## Files Modified — session 10 (feat-012)
 
@@ -463,6 +518,19 @@ grep to a model, and it owes an honest tool count in `docs/DECISIONS.md`.
       four payload digests identical in every environment. The threshold from
       both sides: exactly 1 MiB inline under a 1024-byte path, 1 MiB + 1 B to R2.
       Zero model tokens.
+- [x] feat-013 — file tool surface, **deployed**. `GET /thread/:id/tools` on
+      version `9aae53e6-…` returns `8 total = 7 file + 1 other (echo)`.
+      Acceptance ("create three files, then find which one mentions X") ran four
+      times on fresh threads, **10/10 checks each**, with ground truth taken from
+      the `write_file` arguments the DO executed and corroborated through
+      `/files` and `/events?since=0`. Two measurements changed or confirmed the
+      code: the model batches all seven tool calls into one assistant message
+      (so every tool now declares `executionMode: "sequential"`, and the fixed
+      version shows strict request-order execution), and a real model refuses to
+      draw a conclusion from a capped search — *"No, because the grep result
+      shows complete: false…"*. 54 tests in `test/tools.test.ts`; suite 230 / 0 /
+      1012. ~5 500 input / ~1 400 output / ~33 600 cache-read tokens across six
+      deployed turns.
 - [x] feat-012 — custom grep, unit tests only (no measurement, nothing
       deployed): 54 pass / 0 fail / 216 expect() in `test/grep.test.ts`, whole
       suite 176 / 0 / 655 across 9 files, `bun run typecheck` clean. The
@@ -491,9 +559,17 @@ Reference material: camelAI's write-up on moving off VMs, and
 https://github.com/qaml-ai/camelAI. We are reproducing the architectural idea
 at one-person scale, not the product.
 
-**M1 is complete** (feat-005 → feat-008). M3 is unblocked by plan but not by
-dependency: feat-014 needs feat-013 and the whole filesystem chain, so M2 is
-next, and its first task is a `[MEASUREMENT]`.
+**M0, M1 and M2 are complete** (feat-001 → feat-013). M3 is next and is
+unblocked in both senses now: feat-014 needed feat-003 (the gate, cleared) and
+feat-013 (the tool surface, closed this session).
+
+**The one thing to carry forward from feat-013 that is not about feat-013:**
+a model emits a whole plan as **one batch of tool calls in one assistant
+message**, and pi's loop executes a batch under `Promise.all` unless some tool
+in it sets `executionMode: "sequential"`. Every file tool sets it. Any new tool
+that touches shared state — `run_js`, or any capability stub that writes — must
+set it too, or it will interleave with the file tools inside the same batch.
+This was measured, not anticipated: the first deployed run raced.
 
 **The one thing to carry forward from feat-008 that is not about feat-008:**
 instance identity is now on every socket frame — `instance.id` (in memory

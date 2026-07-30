@@ -47,6 +47,11 @@ describe("parseRoute", () => {
       threadId: "alpha",
       action: "files",
     });
+    expect(parseRoute("/thread/alpha/tools")).toEqual({
+      kind: "thread",
+      threadId: "alpha",
+      action: "tools",
+    });
   });
 
   test("trailing slashes are tolerated", () => {

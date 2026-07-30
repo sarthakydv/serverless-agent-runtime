@@ -1,5 +1,9 @@
 import { Agent } from "@earendil-works/pi-agent-core";
-import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
+import type {
+  AgentEvent,
+  AgentMessage,
+  AgentTool,
+} from "@earendil-works/pi-agent-core";
 import { DurableObject } from "cloudflare:workers";
 import { offersSubprotocol, WS_SUBPROTOCOL } from "./auth";
 import type { Env } from "./env";
@@ -14,7 +18,7 @@ import { resolveModel } from "./model";
 import { R2_SPIKE_PREFIX, roundTrip, type R2RoundTripResult } from "./r2";
 import { parseClientMessage } from "./socket";
 import { streamFn } from "./stream";
-import { createEchoTool } from "./tools/echo";
+import { createThreadTools, describeTools, type ToolRegistry } from "./tools";
 import {
   Transcript,
   type StoredEvent,
@@ -54,11 +58,26 @@ interface Attachment {
   since: number;
 }
 
+/**
+ * The system prompt, and what it is deliberately not doing.
+ *
+ * It describes the filesystem and tells the model to use the tools rather than
+ * answer from memory. It does **not** carry any security instruction, and
+ * nothing in it is load-bearing for isolation — `docs/RESUME-CLAIMS.md` bullet 3
+ * turns on that being true, and it stays true by there being nothing here to
+ * remove. The per-tool contracts (which glob syntax, which regex constructs,
+ * what a cap does) live in the tool descriptions, where the model reads them
+ * next to the call it is about to make.
+ */
 const SYSTEM_PROMPT = [
   "You are a coding agent running inside a Cloudflare Durable Object.",
-  "You have one tool, `echo`. When the user asks you to echo something, call",
-  "it rather than answering from memory, then state both the echoed text and",
-  "the echoCallsInThisThread value the tool returned.",
+  "You have a filesystem of your own: paths are absolute, there is no working",
+  "directory, and it starts empty. Use the file tools to read and change it",
+  "rather than answering from memory — you cannot see a file you have not read.",
+  "When a result says complete: false, it is a subset of the truth: read",
+  "skipped and stoppedBy before concluding that something is not there.",
+  "You also have `echo`, a diagnostic that returns a counter held by the",
+  "server; when asked to echo something, call it and state both values.",
   // Was an unconditional "keep replies to a couple of sentences" in feat-005,
   // where every turn was an echo round-trip. feat-008 needs turns long enough
   // to be interrupted part-way through, so length is now the user's call.
@@ -237,6 +256,31 @@ export class AgentThread extends DurableObject<Env> {
    */
   files(): FileStat[] {
     return this.fs.stats();
+  }
+
+  /**
+   * The tools this thread hands the model, built once per turn.
+   *
+   * They close over `this.fs`, which was constructed with the tenant id captured
+   * in the constructor. No tool takes a tenant, a bucket or a key — see
+   * `src/tools/files.ts` — so there is nothing in a tool call the model could
+   * fill in to reach another thread's rows.
+   */
+  private buildTools(): AgentTool<any>[] {
+    return createThreadTools(this.fs, (text) => this.recordEcho(text));
+  }
+
+  /**
+   * feat-013's count, read out of the tools that were actually constructed.
+   *
+   * T2.5 says to count the tools honestly. This is what "honestly" is worth
+   * doing about it: the same call {@link runTurn} makes, described rather than
+   * executed, so the number in `docs/DECISIONS.md` is a paste of what the
+   * running Durable Object hands the model rather than a number maintained by
+   * hand alongside the code.
+   */
+  tools(): ToolRegistry {
+    return describeTools(this.buildTools());
   }
 
   /**
@@ -509,7 +553,7 @@ export class AgentThread extends DurableObject<Env> {
       initialState: {
         systemPrompt: SYSTEM_PROMPT,
         model,
-        tools: [createEchoTool((text) => this.recordEcho(text))],
+        tools: this.buildTools(),
         // The context for this turn comes out of SQLite, not out of memory. A
         // cold Durable Object — first request after a restart, an eviction, or
         // a redeploy — reconstructs the whole conversation here.

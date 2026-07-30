@@ -224,20 +224,39 @@ file is inline or in R2; that is the point of routing inside the store.
 Replaces bash. Each tool must be justified by a task in the eval suite; if
 nothing in the suite needs it, cut it.
 
-| Tool | Notes |
-|---|---|
-| `read_file` | offset/limit for large files |
-| `write_file` | routes to inline or R2 by size |
-| `edit_file` | exact string replacement, fails on ambiguity |
-| `list_dir` | |
-| `glob` | our own matcher — no library |
-| `grep` | our own — walks the file table, not a filesystem |
-| `delete_path` | |
-| `run_js` | code mode; see below |
+| Tool | Notes | Status |
+|---|---|---|
+| `read_file` | offset/limit in **lines** — the line numbers `grep` reports | feat-013 |
+| `write_file` | routes to inline or R2 by size; reports which | feat-013 |
+| `edit_file` | exact string replacement, refuses on ambiguity or non-UTF-8 | feat-013 |
+| `list_dir` | direct children only; capped and reported | feat-013 |
+| `glob` | our own matcher — no library | feat-013 |
+| `grep` | our own — walks the file table, not a filesystem | feat-013 |
+| `delete_path` | a non-empty directory needs `recursive: true` | feat-013 |
+| `run_js` | code mode; see below | feat-014 |
 
 `grep` and `glob` are custom because there is no filesystem to shell out to.
 Know your matching semantics well enough to defend them: which glob syntax is
 supported, whether grep is line- or file-oriented, what the result cap is.
+
+**Three properties hold across the whole surface** (`src/tools/files.ts`):
+
+1. **`complete` on every result.** Every cap this layer adds is reported, never
+   applied silently, and an incomplete result's text starts with
+   `INCOMPLETE RESULT:` before the JSON. An agent handed a truncated search
+   concludes a string is not there and cannot detect that it was wrong.
+2. **`executionMode: "sequential"` on all seven.** Models emit a whole plan as
+   one batch of tool calls — measured, feat-013 — and pi runs a batch under
+   `Promise.all` unless a tool says otherwise. Seven concurrent mutations of one
+   `FileStore` is a race; sequential is what makes the model's own ordering the
+   order things happen in.
+3. **No tool takes a tenant, a bucket, a key or a storage location.** They close
+   over one `FileStore` built with the tenant id captured in the DO constructor.
+   A test reads every schema and asserts it.
+
+The count is not maintained here. `GET /thread/:id/tools` reports the array the
+Durable Object would hand the model — 7 file tools plus `echo`, feat-005's
+diagnostic — and `docs/DECISIONS.md` records that route's output.
 
 ## Code mode
 

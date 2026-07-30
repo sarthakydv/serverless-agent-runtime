@@ -107,6 +107,12 @@ export default {
           return json({ thread: route.threadId, files: await stub.files() });
         }
 
+        // feat-013's count, straight out of the constructed tool array. Reading
+        // it costs one Durable Object instantiation and no model tokens.
+        if (route.action === "tools") {
+          return json({ thread: route.threadId, registry: await stub.tools() });
+        }
+
         const count =
           route.action === "bump" ? await stub.bump() : await stub.count();
         return json({
@@ -124,7 +130,7 @@ export default {
               "/health",
               "/thread/:id/(bump|count|spike|history)",
               "/thread/:id/r2",
-              "/thread/:id/(fs|files)",
+              "/thread/:id/(fs|files|tools)",
               "/thread/:id/events?since=<seq>",
               "WebSocket /thread/:id/ws",
             ],

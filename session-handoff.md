@@ -5,7 +5,7 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0 and M1 are complete; M2 is four tasks of five.**
+- **Current status:** **M0, M1 and M2 are all complete. M3 is next.**
   The agent loop runs inside the DO (feat-005), the conversation persists in its
   SQLite and survives a restart (feat-006), tokens stream over a WebSocket into
   a bare HTML client against the deployed Worker (feat-007), and the stream
@@ -16,12 +16,14 @@
   byte-identical, deployed. **feat-011 and feat-012 are done** — a hand-written
   glob and a hand-written grep over the file table, both with the supported
   *and* the deliberately-unsupported syntax written down in
-  `docs/DECISIONS.md`. **Next is feat-013 (the file tool surface)**, whose
-  dependencies are now all done; it is the first thing that shows either matcher
-  to a model.
+  `docs/DECISIONS.md`. **feat-013 closed this session**: seven file tools over
+  that filesystem, exposed to the model, driven end to end on the deployed
+  Worker — which is also the first time the filesystem, the glob or the grep
+  has run on workerd at all. **Next is feat-014 (`run_js` through the Worker
+  Loader)**, the start of M3.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
-  version `db29dbc2-9dcc-4a49-bed1-8470ef1c9e43`. Every route except `/health`
+  version `9aae53e6-210c-4659-b01a-2e41d880b895`. Every route except `/health`
   needs `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on
   the `/ws` upgrade only, the same secret as an offered subprotocol
   `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
@@ -53,6 +55,93 @@
 | feat-010 Filesystem with R2 spillover | **done** | 1 KB inline, 5 MB an R2 pointer, both byte-identical; deployed, 19/19 |
 | feat-011 Custom glob | **done** | hand-written matcher, both halves of the syntax documented; 50 tests, `**` across boundaries + a non-match |
 | feat-012 Custom grep | **done** | hand-written NFA engine, no backtracking; 54 tests, a match **inside** an R2-spilled file at byte 1 048 640 |
+| feat-013 File tool surface | **done** | 8 tools = 7 file + `echo`, counted by the deployed Worker; acceptance 10/10 × 4 runs |
+
+## feat-013 — the tool surface, and the two things it measured
+
+`src/tools/files.ts` (the seven tools) and `src/tools/index.ts` (the registry).
+They close over one `FileStore`, the one the Durable Object constructed with its
+own tenant id. **Deployed and exercised by a real model** — which also
+discharges the caveat feat-011 and feat-012 both closed with: glob and grep had
+never run on workerd, and now they have.
+
+### The count, and why it is three numbers
+
+`GET /thread/:id/tools` reports the array the DO would hand the model:
+**8 total = 7 file tools + 1 other (`echo`)**. Not written down anywhere —
+`describeTools()` describes the constructed array, and `docs/DECISIONS.md`
+pastes the route's output. `echo` is feat-005's diagnostic and stays because
+`/history` still reports `echoCalls`; removing earlier evidence to round a count
+to eight is the exact failure this repo is written against. feat-014's `run_js`
+makes it 9, and "**8 file-and-execution tools**" (echo excluded) is the shape
+the resume bullet's phrasing was reaching for — not claimed until it exists.
+
+### The two things not to unpick
+
+1. **`executionMode: "sequential"` on all seven.** Measured, not precautionary:
+   glm-4.7 emitted all seven tool calls in **one assistant message**, pi runs a
+   batch under `Promise.all` unless a tool opts out, and the first deployed run
+   was seven concurrent operations against one `FileStore` whose results came
+   back in an unrelated order. One sequential tool in a batch makes the whole
+   batch sequential. **Any new tool that touches the filesystem must declare it
+   too** — including anything feat-014 or feat-015 adds — or it will interleave
+   with these inside the same batch.
+2. **`complete` reaches the model, and it is shouted.** Every result carries it;
+   when it is false the text starts `INCOMPLETE RESULT:` and a sentence naming
+   the reason, before the JSON. The grep wrapper forwards `skipped` and
+   `stoppedBy` in full — feat-012's standing instruction. A deployed probe shows
+   it works: handed a capped grep and asked whether it could know the total, the
+   model answered *"No, because the grep result shows complete: false and
+   stoppedBy indicates it stopped at the 5-match limit."*
+
+### The surface feat-014 will sit next to
+
+```
+read_file(path, offset?, limit?)          offset/limit are LINES, and the line
+                                          numbers are exactly grep's
+write_file(path, content)                 reports storage: inline | r2
+edit_file(path, oldText, newText, replaceAll?)
+list_dir(path?, limit?)                   direct children only
+glob(pattern, from?, kind?, limit?)       paths only; the cap lives here, not in
+                                          feat-011, and it is reported
+grep(pattern, include?, from?, fixed?, caseInsensitive?, limit?)
+delete_path(path, recursive?)             a non-empty directory needs recursive
+```
+
+Parameters are `camelCase` (tool names are `snake_case`) so grep's arguments
+pass straight into `GrepOptions` with no translation table. glm-4.7 wrote them
+correctly across six deployed turns; that is a smoke test, not a contract
+validation, and feat-018 is where a real answer comes from.
+
+### Four things that will look surprising if you meet them cold
+
+- **`complete: false` on a window the caller asked for.** `read_file` with an
+  `offset` is not "the whole file", so `complete` is false and `truncatedBy` is
+  `"range"`. It means what it says: this is not all of it.
+- **The grep tool drops five per-match numeric fields** (`lineByteOffset`,
+  `matchByteOffset`, `matchByteLength`, `matchLength`, `textStart`). Only at the
+  tool layer, and only because nothing on this surface takes a byte offset —
+  `edit_file` addresses text by content. `grep.ts` still returns them, and
+  `run_js` will call that API directly.
+- **`edit_file` refuses a file that is not valid UTF-8**, even though
+  `read_file` will read it. Writing the decoded string back would replace
+  undecodable bytes with U+FFFD — an edit to a line nobody asked about.
+- **`done.text` is the last assistant message, not the turn.** Any turn with a
+  tool call has ≥2 assistant messages, so text deltas accumulated across a turn
+  will not equal `done.text` — 355 chars vs 323 in feat-013's exercise, the
+  difference being exactly the 32-character preamble before the tool calls.
+  feat-007's and feat-008's byte-identical results were on single-message turns
+  and stand as made. **Whoever records feat-021's demo needs to know this.**
+
+### Acceptance, and how it avoids trusting the model
+
+`bun scripts/tool-check.ts <deployed host>`. Ground truth is read out of the
+`write_file` **arguments the Durable Object executed and persisted**, not out of
+the model's answer, then compared against what grep found and what the model
+said. Four runs on fresh threads, **10/10 checks each**, corroborated through
+`/files` and `/events?since=0`. Suite after the feature: `bun test` **230 pass /
+0 fail / 1 012 expect()** across 10 files (was 176 / 0 / 655), typecheck clean.
+Cost: ~5 500 input / ~1 400 output / ~33 600 cache-read tokens over six turns.
 
 ## feat-012 — the grep, and the one thing not to weaken
 

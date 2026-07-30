@@ -24,6 +24,9 @@ const THREAD_ACTIONS = [
   "r2",
   "fs",
   "files",
+  // feat-013. Read-only, spends no model tokens, and reports the tool array the
+  // DO would hand the model — the evidence behind T2.5's "count them honestly".
+  "tools",
 ] as const;
 
 function isThreadAction(value: string): value is ThreadAction {

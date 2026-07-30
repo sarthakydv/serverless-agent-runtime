@@ -2924,3 +2924,280 @@ Whole suite after the feature: `bun run typecheck` clean, `bun test` **176 pass 
   `\d` to be Unicode — is feat-013's question. If it turns out models write
   patterns this refuses, that is an argument for changing the contract, made
   there and recorded here.
+
+---
+
+## 2026-07-31 — File tool surface: eight tools, seven of them files, and the count read out of the running Worker (feat-013, T2.5)
+
+**Why this entry exists.** T2.5 asks for two things: expose the file tools to the
+model, and *"count them honestly and record the count"*. The count is a resume
+number (`docs/RESUME-CLAIMS.md`, bullet 2 — "eight ... tools"), and a number
+maintained by hand in a document is exactly the kind that drifts away from the
+code. So the count below is not written down: it is **read out of the deployed
+Durable Object**, through a route that describes the array it would hand the
+model.
+
+This is also the first feature in which the filesystem, the glob and the grep are
+touched by a model at all, and the first time any of them runs on real
+infrastructure. feat-011 and feat-012 both closed with the same caveat — *"passes
+under Bun is not ran on workerd"*. That caveat is now discharged.
+
+### THE COUNT — 8 total, 7 file tools, 1 diagnostic
+
+`GET /thread/:id/tools` on the deployed Worker, version
+`9aae53e6-210c-4659-b01a-2e41d880b895`:
+
+```
+tools   8 total = 7 file + 1 other (echo)
+  read_file    params=['path', 'offset', 'limit']                                    required=['path']
+  write_file   params=['path', 'content']                                            required=['path', 'content']
+  edit_file    params=['path', 'oldText', 'newText', 'replaceAll']                   required=['path', 'oldText', 'newText']
+  list_dir     params=['path', 'limit']                                              required=[]
+  glob         params=['pattern', 'from', 'kind', 'limit']                           required=['pattern']
+  grep         params=['pattern', 'include', 'from', 'fixed', 'caseInsensitive', 'limit']  required=['pattern']
+  delete_path  params=['path', 'recursive']                                          required=['path']
+  echo         params=['text']                                                       required=['text']
+```
+
+**Three numbers, and which one is which**, because a single number here would be
+a small lie whichever one it was:
+
+- **7** — the file surface. This is what the eval suite's arm A will measure.
+- **8** — what the model actually sees today. `echo` is feat-005's diagnostic: it
+  increments a counter in the DO's SQLite and returns a number the model cannot
+  guess, which is how feat-005 and feat-006 proved a tool call really executed
+  inside the Durable Object. `/history` still reports `echoCalls`. Deleting it to
+  make the file count come out at eight would have broken earlier evidence in
+  order to round a number, which is the precise failure this project is written
+  against.
+- **9** is what it becomes when feat-014 adds `run_js`; **8 file-and-execution
+  tools** with `echo` excluded is the shape the resume bullet's phrasing was
+  reaching for. Nothing is claimed for it until feat-014 exists.
+
+The route is not a summary written alongside the code — `describeTools()` takes
+the constructed array, and `AgentThread.tools()` calls it on the same
+`buildTools()` the turn calls. `test/tools.test.ts` asserts the seven names
+against `FILE_TOOL_NAMES` so the two cannot drift silently.
+
+### The decisions this layer makes, and why they are not in `src/fs/`
+
+`src/fs/` was already a complete filesystem. Everything in `src/tools/files.ts`
+is a decision that only exists once the caller is a model.
+
+**1. The caps that feat-011 deliberately refused.** glob has no result cap,
+because "a truncated glob is not a smaller answer, it is a wrong one" — and its
+own note said a cap "belongs at the tool layer where the truncation can be
+*reported*". This is that layer. `MAX_GLOB_RESULTS = 1000`,
+`MAX_LIST_ENTRIES = 1000`, `MAX_READ_LINES = 2000`, `MAX_READ_CHARS = 65 536`,
+and a **default** grep limit of 100 under feat-012's ceiling of 1 000. Every one
+is a design cap — nothing was benchmarked — and every one is safe only because
+reaching it sets `complete: false` and names itself.
+
+**2. Refusals a library would not make.** `FileStore.remove` is unconditionally
+recursive, which is right for a function and wrong for a sentence: `delete_path`
+counts the subtree first and refuses with the number unless `recursive: true`.
+`edit_file` refuses an ambiguous match and names the lines. `read_file` and
+`edit_file` refuse a binary file (feat-012's rule — a NUL byte — for feat-012's
+reasons), and `edit_file` additionally refuses a file that is *not valid UTF-8*,
+because writing the decoded string back would replace undecodable bytes with
+U+FFFD: an edit to a line nobody asked about.
+
+**3. `complete` is on every result, and it is shouted.** When it is false the
+text the model reads starts with `INCOMPLETE RESULT:` and a sentence naming the
+reason, before the JSON. The structured field is what a program branches on; the
+sentence is for the reader that is a language model. See the deployed probe
+below — it works.
+
+**4. The grep wrapper forwards the whole record.** `skipped` and `stoppedBy` come
+through unchanged, in full. What it *does* drop, at this layer and only here, is
+the five per-match numeric fields (`lineByteOffset`, `matchByteOffset`,
+`matchByteLength`, `matchLength`, `textStart`): nothing on this surface takes a
+byte offset — `edit_file` addresses text by content — so they would be five
+fields of context per match that no tool in the set can consume. `grep.ts` still
+computes them, and feat-014's `run_js` will call that API directly.
+
+**5. Line numbers are one vocabulary.** `read_file`'s `offset` is documented as
+taking the line number `grep` reports, and `splitLines()` exists to agree with
+`grep.ts` exactly: LF only, a trailing LF does not invent an empty last line, an
+empty file has no lines. A test greps a 600-line file, feeds the reported line
+straight back into `read_file` as `offset`, and asserts the line comes back.
+
+**6. Parameters are camelCase, tool names are snake_case.** `oldText`,
+`caseInsensitive`, `replaceAll` — so the grep tool's arguments pass straight
+through to `GrepOptions` with no translation table to drift. Whether a model
+fumbles that spelling is a feat-017/019 question; four deployed turns on glm-4.7
+did not.
+
+### MEASURED: the model batches tool calls, and the batch was a race
+
+The first deployed exercise of the surface asked for seven operations in order.
+**glm-4.7 emitted all seven in one assistant message** — write, list, read, edit,
+glob, delete, list — and pi's agent loop runs a batch under `Promise.all` unless
+a tool in it declares `executionMode: "sequential"`. So the first run executed
+seven concurrent operations against one `FileStore`. The events, in arrival
+order, on version `09ffc7fe-cd92-4775-9321-00bca4367bfa`:
+
+```
+seq  7-13  tool_call   write_file, list_dir, read_file, edit_file, glob, delete_path, list_dir   (one message)
+seq 14     tool_result list_dir     {"entries":[{"name":"a.txt","size":13}],...}
+seq 15     tool_result glob         {"paths":["/work/a.txt"],...}
+seq 16     tool_result list_dir     {"entries":[],"total":0,...}
+seq 17     tool_result write_file   {"path":"/work/a.txt","bytes":13,"created":true,...}
+seq 18     tool_result delete_path  {"removed":1,...}
+seq 19     tool_result read_file    {"content":"one\ntwo\nthree",...}
+seq 20     tool_result edit_file    {"replacements":1,"lines":[2],...}
+```
+
+Results came back in an order unrelated to the order requested. The end state
+happened to be sane and that was luck: `FileStore.write` awaits an R2 put and
+then a transaction, so two writes to one path can interleave between those
+awaits, and a delete can land between a read's `stat` and its `read`.
+
+**Fix: all seven tools declare `executionMode: "sequential"`.** One such tool in
+a batch makes the whole batch sequential, which is what makes the model's own
+ordering mean anything. The identical prompt on version
+`9aae53e6-210c-4659-b01a-2e41d880b895`:
+
+```
+seq  6 tool_call write_file   → seq  7 tool_result {"bytes":13,"lines":3,"created":true}
+seq  8 tool_call list_dir     → seq  9 tool_result {"entries":[{"name":"a.txt","size":13}],"total":1}
+seq 10 tool_call read_file    → seq 11 tool_result {"content":"one\ntwo\nthree","complete":true}
+seq 12 tool_call edit_file    → seq 13 tool_result {"replacements":1,"lines":[2]}
+seq 14 tool_call glob         → seq 15 tool_result {"paths":["/work/a.txt"],"complete":true}
+seq 16 tool_call delete_path  → seq 17 tool_result {"removed":1}
+seq 18 tool_call list_dir     → seq 19 tool_result {"entries":[],"total":0}
+```
+
+Each call is followed by its own result, in the order the model wrote them, and
+the read at step 3 correctly sees the pre-edit content. This is a *measurement*,
+not a precaution: the race was observed before it was fixed.
+
+### MEASURED: a real model acts on `complete: false`
+
+The whole feature is built on the claim that a partial answer must be
+unmistakable. One deployed turn tests whether that survives contact with a model
+rather than with a unit test. The model wrote a 30-line file, then called grep
+with `limit: 5`, and was asked whether it could know how many lines contain the
+word:
+
+```
+tool_result grep {"matches":[5 lines],"complete":false,"skipped":[],
+  "stoppedBy":[{"kind":"match-limit","limit":5,"atPath":"/data/log.txt",
+                "filesUnsearched":0}],"candidates":1,"filesSearched":0,
+  "filesMatched":1,"bytesRead":479}
+
+done "No, because the grep result shows complete: false and stoppedBy
+      indicates it stopped at the 5-match limit."
+```
+
+Note `filesSearched: 0` alongside `filesMatched: 1` — feat-012's deliberate
+accounting: a file the cap cut short was not searched *to its end*, so it is not
+counted as searched, and `stoppedBy[].atPath` names it. One turn on one model is
+an anecdote, not a rate; feat-018's suite is where a rate would come from.
+
+### Acceptance — T2.5: "create three files, then find which one mentions X"
+
+`bun scripts/tool-check.ts <deployed host>`. The model is told to write three
+files and to put the token in exactly one **without saying which**, then to find
+it with grep. **Ground truth is not the model's answer** — it is read out of the
+`write_file` arguments the Durable Object actually executed and persisted, so the
+check compares grep's result against what was really written rather than against
+what the model says it wrote.
+
+Four runs, all on fresh threads, 10/10 checks each. The last is on the shipped
+version `9aae53e6-210c-4659-b01a-2e41d880b895`:
+
+```
++  6459ms  tool_call    write_file {"path":"/notes/tides.md",...}
++  6459ms  tool_result  write_file {"path":"/notes/tides.md","bytes":228,"lines":1,"storage":"inline","created":true,"previousBytes":null}
++  6459ms  tool_call    write_file {"path":"/notes/basalt.md",...}
++  6459ms  tool_result  write_file {"path":"/notes/basalt.md","bytes":230,"storage":"inline","created":true}
++  6459ms  tool_call    write_file {"path":"/notes/lichen.md",...}
++  6459ms  tool_result  write_file {"path":"/notes/lichen.md","bytes":354,"storage":"inline","created":true}
++  8143ms  tool_call    grep {"pattern":"quartzite","from":"/notes"}
++  8143ms  tool_result  grep {"matches":[{"path":"/notes/lichen.md","line":1,"column":318,...}],"complete":true,"candidates":3,"filesSearched":3}
++  9798ms  done         {"text":"/notes/lichen.md",...}
+
+ok    three write_file calls  3
+ok    exactly one file was written containing "quartzite"  1 → /notes/lichen.md
+ok    grep was called  1 time(s)
+ok    the search reported itself complete  {"complete":true,"skipped":0,"stoppedBy":0}
+ok    grep found the file the token was actually written into  grep: ["/notes/lichen.md"]  truth: /notes/lichen.md
+ok    the final answer names that path  "/notes/lichen.md"
+ok    no tool call errored  0 errors
+ok    the file table holds exactly three files  ["/notes/basalt.md","/notes/lichen.md","/notes/tides.md"]
+ok    the file grep named is a row in the table
+ok    every tool call the socket showed is also in SQLite  socket 4, stored 4
+
+tokens  in 611  out 252  cacheRead 6400  cacheWrite 0
+events  20 rows, 21 frames
+10/10 checks passed
+```
+
+Three independent paths agree, the same method feat-007, feat-008 and feat-010
+used: the live socket frames, the same events re-read from SQLite through
+`/events?since=0`, and the file table through `/files`, a route that only
+SELECTs.
+
+**Turn latency, four runs:** 21 875 ms (cold), 10 607 ms, 10 632 ms, 9 606 ms.
+Not a benchmark — one thread each, no repetition, and the provider dominates. It
+is recorded because T4.3 owes an end-to-end turn latency and this is the first
+honest sighting of one. A fifth run (the seven-tool exercise) took **103 s**,
+almost all of it a stall between the last tool result at 5.1 s and the summary
+message; the provider, not the DO. Any latency claim needs T4.3's repetition,
+not these numbers.
+
+**Cost, four acceptance runs + two exercises:** roughly 5 500 input, 1 400 output
+and 33 600 cache-read tokens across six turns on `glm-4.7` — under 10 000
+non-cached tokens for the whole feature.
+
+### Unit tests — 54, and what they are for
+
+```
+$ bun test test/tools.test.ts
+ 54 pass
+ 0 fail
+ 356 expect() calls
+Ran 54 tests across 1 files. [70.00ms]
+```
+
+They test the adapter, not the filesystem: glob and grep already have 104 tests
+between them. Five of the 54 are about the *surface* rather than any one tool —
+the seven names, the two counts, that every tool and every parameter carries a
+description, that all seven declare sequential execution, and that **no schema
+anywhere contains a parameter named for a tenant, a bucket, a key or a storage
+location**. That last one is the structural half of the isolation claim at this
+layer, and it is a test rather than a sentence because feat-015 has to hold the
+same line for the sandbox.
+
+Whole suite after the feature: `bun run typecheck` clean, `bun test` **230 pass /
+0 fail / 1 012 expect()** across 10 files, up from 176 / 0 / 655 across 9.
+
+### What feat-013 does NOT establish
+
+- **The caps are design caps, not measurements.** 2 000 lines, 65 536 characters,
+  1 000 paths, 1 000 entries, 100 default matches. Nothing was benchmarked to
+  pick any of them, and no measurement in this repo says a 2 000-line read is the
+  right size for a context window. They are bounds chosen to be reported.
+- **Four deployed turns is not a pass rate.** Every acceptance run passed and the
+  model drove all seven tools without a single tool error — on one model
+  (`glm-4.7`), on tasks written by the person who wrote the tools. That is a
+  smoke test. Whether this surface *outperforms* an open-ended one, and whether
+  the gap widens on smaller models, is T4.3 and is not answered here.
+- **The descriptions have not been iterated.** Each tool's description is a first
+  draft. If feat-018 shows a model reaching for glob syntax this refuses, or
+  writing `case_insensitive`, that is an argument for changing the contract on
+  purpose — recorded here, not patched quietly.
+- **No concurrency claim beyond ordering.** `executionMode: "sequential"` orders
+  the tool calls *within one turn*. Two turns on one thread cannot overlap
+  (`turnInFlight`), but nothing here makes `FileStore` itself concurrency-safe,
+  and feat-014's isolates will be able to call into it.
+- **`done.text` is the last assistant message, not the turn.** Any turn with a
+  tool call has at least two assistant messages, so a client accumulating text
+  deltas across the whole turn will *not* match `done.text` — measured here as
+  355 chars of deltas against 323 of `done.text`, the difference being exactly
+  the 32-character preamble "I'll execute each step in order:" that preceded the
+  tool calls. feat-007 and feat-008 compared them on single-message turns and
+  found them byte-identical, and both claims stand as made. Whoever records the
+  feat-021 demo should know the two fields stop agreeing the moment a tool is
+  called.
