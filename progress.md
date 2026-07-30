@@ -6,7 +6,7 @@ startup. Per-feature evidence lives in `docs/evidence/<feat-id>.md`.
 
 ## Current State
 
-**Last updated:** 2026-07-31 (session 14 — harness maintenance, no feature work)
+**Last updated:** 2026-07-31 (session 15 — harness alignment, no feature work)
 **Active feature:** none. Nothing is `in-progress`.
 **Next feature:** **feat-016 (execution limits)** — the last feature in M3 and the
 only thing feat-017 is waiting on.
@@ -55,6 +55,30 @@ One line per finished feature. The full pasted output is in
 ### What's in progress
 
 Nothing.
+
+### The harness, as of session 15
+
+`./init.sh` **can now fail.** It could not before: `typecheck`, `bun test` and
+the tracker check each ended in `|| echo "FAILED: …"` under `set -e`, which makes
+the command succeed. Failures are counted now and it exits 1 naming each. It runs
+`bun install` · `typecheck` · `lint` · `bun test` ·
+`scripts/check-feature-list.ts` · `scripts/decisions-index.ts --check`, and
+`.github/workflows/ci.yml` runs the same set (never executed — nothing is pushed).
+
+- **`scripts/check-feature-list.ts`** replaces the orchestration root's
+  `../scripts/check-feature-list.py`, which resolved on one machine and degraded
+  to a green `note: not found` everywhere else. Three rules: every feature has a
+  `verification` command, no `done` feature has empty `evidence`, at most one
+  feature `in-progress`.
+- **`verification` is on all 22 features**, with `"verification_required": true`
+  so it is enforced, not noted. Each is that feature's `**Check:**` from
+  `docs/TASKS.md` reconciled with its evidence file. **feat-009's is deliberately
+  not runnable at HEAD and says so** — its probe was reverted after the
+  measurement, into `docs/probes/feat-009-ceiling-probe.md`.
+- **Biome 2.5.6**, covering `scripts/` as well as `src/` and `test/` (`tsc` sees
+  only the latter two). Rules disabled and why: `docs/DECISIONS.md`, 2026-07-31.
+- **`docs/DECISIONS.md`'s index is generated.** Append, then
+  `bun run decisions-index`, or the next `./init.sh` fails.
 
 ### What's next — feat-016 (execution limits)
 
@@ -144,6 +168,14 @@ narrative is in `docs/history/sessions.md`.
 9. **The threshold was measured, not chosen.** `src/fs/limits.ts` carries
    feat-009's provenance beside the constant. Do not re-pick it, and do not
    "simplify" the path cap away — it is what turns the threshold into arithmetic.
+10. **A check that has never failed is not known to work.** Every gate in
+    `./init.sh` was broken on purpose and observed to exit non-zero naming the
+    problem. `cmd || echo "FAILED: …"` is the shape that caused this — it makes
+    the command succeed. Do not reintroduce it, in the shell or anywhere else.
+11. **Nothing in this repo may reach outside it.** The tracker check used to
+    resolve to `../scripts/`, one directory above an unpublished root; for every
+    clone and for CI it was simply absent, and the run stayed green. Checks live
+    here or they do not exist.
 
 ## Deployed state
 
@@ -163,7 +195,8 @@ Both previously exposed secrets — the z.ai key (session 2) and
 | You want | Read |
 |---|---|
 | tracker state | `./init.sh` |
-| one feature's spec and check | its entry in `feature_list.json`, then `docs/TASKS.md` |
+| one feature's spec and check | its entry in `feature_list.json` (`verification` is the command), then `docs/TASKS.md` |
+| what is in `docs/DECISIONS.md` | the generated index at the top of it |
 | one feature's pasted output | `docs/evidence/<feat-id>.md` |
 | a decision or a measurement | `docs/DECISIONS.md` |
 | how a feature was built | `docs/history/sessions.md` |

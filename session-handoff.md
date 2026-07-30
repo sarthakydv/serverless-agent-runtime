@@ -45,12 +45,35 @@ DO construction.
 
 1. Read `AGENTS.md`.
 2. Run `./init.sh` — it reports the tracker's counts, anything in flight, and the
-   next available feature.
+   next available feature. **It exits non-zero if anything is broken.** As of
+   session 15 that is true; before it, three of its checks could not fail.
 3. Read that one feature's entry in `feature_list.json` and its task in
-   `docs/TASKS.md`. **Do not read `feature_list.json` end to end.**
+   `docs/TASKS.md`. **Do not read `feature_list.json` end to end.** The entry's
+   `verification` field is the command that decides `done`.
 4. Read this file and `progress.md`.
 
 Nothing is outstanding on billing — Workers Paid is in place and M0 is closed.
+
+### The harness (session 15, no feature work)
+
+`./init.sh` runs `bun install`, `typecheck`, `lint`, `bun test`,
+`scripts/check-feature-list.ts` and `scripts/decisions-index.ts --check`, counts
+failures, and exits 1 naming each. Every gate was broken on purpose and seen to
+fail before being restored.
+
+- **`bun run lint` is Biome 2.5.6**, covering `scripts/` as well as `src/` and
+  `test/` — `tsconfig.json` includes only the latter two, so `scripts/` was
+  unchecked by anything until now. Rules disabled and why: `docs/DECISIONS.md`,
+  2026-07-31. The gate is `--error-on-warnings`; Biome exits 0 on warnings
+  otherwise.
+- **`docs/DECISIONS.md`'s index is generated.** Append, then
+  `bun run decisions-index`, or the next `./init.sh` fails. Never hand-edit
+  between the `INDEX:BEGIN`/`INDEX:END` markers.
+- **`.github/workflows/ci.yml` exists and has never run** — nothing is pushed.
+  It runs only what passes with no `.dev.vars`, no Cloudflare account and no
+  network; its header comment lists what is therefore excluded.
+- **Everything the harness needs is inside this repo now.** Do not reach outside
+  it again.
 
 ## Recommended next step — feat-016 (execution limits)
 
@@ -126,6 +149,14 @@ timeout kills a run, `hostLog` should still carry the lines and the in-isolate
   broken attack looks exactly like a working one. Both are recorded rather than
   quietly fixed.
 - **Do not answer a platform question from documentation.** Measure it.
+- **A check that has never failed is not known to work.** `./init.sh` was green
+  for fourteen sessions while three of its checks were structurally incapable of
+  failing — `cmd || echo "FAILED: …"` under `set -e` makes the command succeed.
+  Break every gate you add, watch it fail, then restore it.
+- **The shell here is not always the one you assume.** `init.sh` is `#!/bin/bash`,
+  but an unquoted `$var` does not word-split under zsh, which has already made a
+  verification loop pass vacuously in a sibling repo. Quote, and check the exit
+  status you actually meant to check.
 
 ## Deployed state
 
@@ -156,6 +187,12 @@ They are not a ritual, and several spend model tokens.
 | `scripts/resume-demo.ts`, `scripts/eviction-probe.ts` | resume-demo yes | you change the resume path |
 
 `scripts/isolation-probe.ts` exits non-zero if any attack succeeds.
+
+The per-feature command is also on the feature itself, in `feature_list.json`'s
+`verification` field — that is the field `./init.sh` requires to be non-empty.
+**feat-009's is the one that cannot be run as written**, and says so in place of
+a plausible-looking command: its probe route was reverted after the measurement
+and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 
 ## Open risks
 
