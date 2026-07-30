@@ -5,7 +5,7 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0 and M1 are complete; M2 is three tasks of five.**
+- **Current status:** **M0 and M1 are complete; M2 is four tasks of five.**
   The agent loop runs inside the DO (feat-005), the conversation persists in its
   SQLite and survives a restart (feat-006), tokens stream over a WebSocket into
   a bare HTML client against the deployed Worker (feat-007), and the stream
@@ -13,10 +13,12 @@
   round-trips byte-identical locally and deployed (feat-004), the DO SQLite BLOB
   ceiling has been measured deployed (feat-009), and **the filesystem is built
   on that number** (feat-010): 1 KB inline, 5 MB an R2 pointer, both
-  byte-identical, deployed. **feat-011 is done** — a hand-written glob over the
-  file table, with the supported *and* the deliberately-unsupported syntax
-  written down in `docs/DECISIONS.md`. **Next is feat-012 (grep)** —
-  hand-written, no library; feat-013 needs it and feat-011 both.
+  byte-identical, deployed. **feat-011 and feat-012 are done** — a hand-written
+  glob and a hand-written grep over the file table, both with the supported
+  *and* the deliberately-unsupported syntax written down in
+  `docs/DECISIONS.md`. **Next is feat-013 (the file tool surface)**, whose
+  dependencies are now all done; it is the first thing that shows either matcher
+  to a model.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
   version `db29dbc2-9dcc-4a49-bed1-8470ef1c9e43`. Every route except `/health`
@@ -50,6 +52,86 @@
 | feat-009 SQLite row ceiling `[MEASUREMENT]` | **done** | 2 199 994 B ok / 2 199 995 B `SQLITE_TOOBIG`; threshold **1 MiB** |
 | feat-010 Filesystem with R2 spillover | **done** | 1 KB inline, 5 MB an R2 pointer, both byte-identical; deployed, 19/19 |
 | feat-011 Custom glob | **done** | hand-written matcher, both halves of the syntax documented; 50 tests, `**` across boundaries + a non-match |
+| feat-012 Custom grep | **done** | hand-written NFA engine, no backtracking; 54 tests, a match **inside** an R2-spilled file at byte 1 048 640 |
+
+## feat-012 — the grep, and the one thing not to weaken
+
+`src/fs/regex.ts` (the engine) and `src/fs/grep.ts` (the search). Hand-written,
+no library — `regex.ts` imports only `FsError`, `grep.ts` imports only `./glob`,
+`./limits`, `./paths` and `./regex`, and neither contains a `RegExp` or a regex
+literal. `RegExp` appears in `test/grep.test.ts` only, as an *oracle*. Nothing
+was deployed and nothing was measured; like feat-011 what this produced is a
+**documented contract**, and `docs/DECISIONS.md` carries all four decisions with
+their reasoning.
+
+### The one thing not to weaken
+
+**`GrepResult` is a record, and `complete` is the field feat-013 must surface to
+the model.** The whole feature is built around one failure mode: an agent that
+searches a tree, is quietly handed a partial result, and concludes a string is
+not there. So:
+
+```ts
+{ pattern, matches, complete, skipped, stoppedBy,
+  candidates, filesSearched, filesMatched, bytesRead }
+```
+
+`complete` is exactly `skipped.length === 0 && stoppedBy.length === 0` (a test
+asserts that identity across five different paths through the function).
+`skipped` names **every** unsearched file individually with a reason —
+`binary`, `file-too-large`, `byte-budget`, `unreadable`, `vanished`. `stoppedBy`
+names the cap, the limit, which file the search was inside, and how many
+candidates were never opened. **A tool wrapper that returns only `matches` throws
+away the entire point of the feature.**
+
+### The four decisions, in one line each
+
+1. **Regex** (`fixed: true` for literal). A catastrophic pattern is *impossible*,
+   not caught: NFA + lockstep Pike simulation, O(program × input) always.
+   Backreferences and lookaround are **refused at compile time by name** because
+   they are what would break the bound. A timeout was considered and rejected —
+   it converts a bad pattern into a partial *result*, the exact failure above.
+2. **Case-sensitive by default, `caseInsensitive` to opt out.** Deliberately
+   unlike glob, which has no such option: glob matches paths, which are a
+   primary key under BINARY collation; grep matches content, which is not.
+3. **`MAX_MATCHES = 1000`**, plus `MAX_FILE_BYTES` (8 MiB), `MAX_TOTAL_BYTES`
+   (64 MiB) and `MAX_LINE_CHARS` (512). All **design caps**, all written as
+   multiples of feat-010's measured threshold, and all **ceilings a caller may
+   lower and cannot raise** — because feat-013 hands them to a model.
+4. **R2-backed files ARE searched.** Cheap-and-wrong is not recoverable;
+   correct-and-expensive is. The cost is bounded in **bytes**, which is why grep
+   still never branches on `storage`: feat-010's routing rule *is* a size rule,
+   so `maxFileBytes: SPILLOVER_THRESHOLD` is the spelling for "inline only".
+
+### The surface feat-013 will call
+
+```
+grep(source, pattern, {
+  from, include,            // feat-011's glob, called as feat-011's glob
+  fixed, caseInsensitive,
+  limit, maxFileBytes, maxTotalBytes, maxLineChars,
+}) → Promise<GrepResult>
+```
+
+`source` is anything with `stats()` and `read(path)`, so `FileStore` fits.
+`include` is a **glob pattern** and its errors are glob's errors.
+
+### Four behaviours that will look surprising if you meet them cold
+
+- **Leftmost-LONGEST, not leftmost-first.** `/a|ab/` on `"ab"` returns `"ab"`
+  here and `"a"` in `RegExp`. A consequence of not backtracking, not a bug.
+- **A pattern that matches the empty string matches every line.** `x*` returns
+  every line with `matchLength: 0`. Documented, not an error — the pattern says
+  what it says, and `complete`/the cap are what protect the caller.
+- **`matchByteOffset` is `null` on a line with invalid UTF-8.** Exact or absent,
+  never approximate. `lineByteOffset` stays exact regardless.
+- **A file with a NUL byte is skipped as `binary`, not searched.** It is a
+  heuristic and is labelled one — UTF-16 text reads as binary, a NUL-free JPEG
+  reads as text — but it is never *silent*.
+
+Suite after this feature: `bun test` **176 pass / 0 fail / 655 expect()** across
+9 files; `test/grep.test.ts` is 54 of them, including a 20 000-pair differential
+test against `RegExp`. Zero model tokens.
 
 ## feat-011 — the glob, and the contract it just fixed
 
@@ -128,6 +210,13 @@ feat-011's glob filters `stats()`. feat-012's grep walks `stats()` and calls
 hides that on purpose, and a search that branched on `storage` would put the
 routing decision in two places. If glob or grep needs something this API does not
 have, add it here rather than reaching past it into SQL.
+
+**feat-012 held that line even though its cost decision looked like a reason to
+break it.** Grep has to bound what it spends on R2, and the resolution is that
+its bounds are in **bytes** rather than in `storage` — which is exact, not a
+dodge, because the routing rule above *is* a size rule. `maxFileBytes:
+SPILLOVER_THRESHOLD` is the spelling for "inline only". Keep that shape if a
+later feature needs a similar control.
 
 ### What the acceptance actually showed, and how
 
@@ -848,29 +937,35 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 
 ## Recommended Next Step
 
-**feat-012 (custom grep)** — it depends only on feat-010, and feat-013 is
-blocked on it. Hand-written on purpose (see AGENTS.md: `grep` and `glob` exist
-because there is no filesystem to shell out to). It sits on `FileStore` in
-`src/fs/store.ts`: walk `fs.stats()`, call `fs.read(path)`. Do not reach past
-that API into SQL, and do not branch on `storage` — `read()` hides inline-vs-R2
-deliberately, and feat-011 held that line (a test asserts a spilled file globs
-identically to an inline one).
+**feat-013 (file tool surface)** — every dependency is done. Expose `read_file`,
+`write_file`, `edit_file`, `list_dir`, `glob`, `grep`, `delete_path` to the model
+with schemas and descriptions, and **count them honestly** in
+`docs/DECISIONS.md`. Acceptance: the agent completes *"create three files, then
+find which one mentions X"* end to end.
 
-It owes a documented decision, not just tests — the same shape feat-011
-delivered, so copy that entry's structure:
+Three things the filesystem chain hands it, which it should not undo:
 
-- **feat-012:** regex or literal, case sensitivity, result cap, and **whether
-  R2-backed files are searched** — either a match inside a spilled file, or an
-  explicit written reason large files are skipped. Note that a 5 MB spilled file
-  costs an R2 `get` per grep, which is the real question behind that choice.
+- **Surface `GrepResult.complete` to the model.** A tool that returns only
+  `matches` discards the property feat-012 was built around. The same argument
+  applies to `skipped` — a model that is told *"/data/x.bin was not searched
+  because it is binary"* can act on it; one that gets an empty list cannot.
+- **Caps are ceilings, not defaults.** `limit`, `maxFileBytes` and
+  `maxTotalBytes` may be lowered by the caller and never raised. If the tool
+  schema exposes them to the model, that property is what keeps
+  `maxTotalBytes: 1e12` from being a request anyone grants.
+- **This is the first time a model sees either matcher.** If it reaches for
+  lookahead, `!(…)`, or expects `*.ts` to recurse, that is a real finding and an
+  argument for **changing the contract on purpose** — edit the table, the test
+  and the implementation together — not for quietly adding syntax.
 
 **Two traps still carried forward:**
 
 - **Verify deployed, not locally.** Local `wrangler dev` coalesces the provider
   stream (feat-007: 5 deltas / 3 moments locally vs 85 / 83 deployed), and its
   SQLite limits are not guaranteed to match production. feat-009 is the latest
-  instance of the rule: the ceiling was taken deployed precisely because local
-  is the wrong place to measure a number that becomes a resume claim.
+  instance of the rule. Neither feat-011 nor feat-012 has ever run on workerd —
+  both are pure TypeScript over strings and bytes, but "passes under Bun" is not
+  "ran on workerd", and feat-013 is where that finally gets tested.
 - **Deploys are not atomic.** ~45 s window where the old version still serves a
   share of traffic. feat-009 hit it again — the route was confirmed live only
   after a 60 s wait. Cheap check: hit the new route and expect the new shape;

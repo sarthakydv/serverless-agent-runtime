@@ -7,6 +7,31 @@
  * sit on it, and it should not have to move underneath them.
  */
 export {
+  grep,
+  MAX_FILE_BYTES,
+  MAX_LINE_CHARS,
+  MAX_MATCHES,
+  MAX_TOTAL_BYTES,
+  type GrepMatch,
+  type GrepOptions,
+  type GrepResult,
+  type GrepSkip,
+  type GrepSkipReason,
+  type GrepSource,
+  type GrepStop,
+} from "./grep";
+export {
+  codePointsOf,
+  compileRegex,
+  MAX_PATTERN_LENGTH,
+  MAX_PROGRAM_SIZE,
+  MAX_REPEAT,
+  Regex,
+  utf8Length,
+  type RegexMatch,
+  type RegexOptions,
+} from "./regex";
+export {
   MAX_PATH_BYTES,
   ROW_RECORD_LIMIT,
   SPILLOVER_THRESHOLD,

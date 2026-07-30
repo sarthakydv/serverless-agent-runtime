@@ -2,11 +2,11 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-31 (session 9)
-**Active Feature:** none — feat-011 closed. **M0 + M1 done; M2 three of five.**
-**Next Feature:** feat-012 (custom grep) — depends only on feat-010, which is
-done. It sits on `FileStore` in `src/fs/store.ts`: walk `fs.stats()`, call
-`fs.read(path)`. feat-013 then needs both it and feat-011.
+**Last Updated:** 2026-07-31 (session 10)
+**Active Feature:** none — feat-012 closed. **M0 + M1 done; M2 four of five.**
+**Next Feature:** feat-013 (file tool surface) — its two remaining dependencies,
+feat-011 and feat-012, are both done. It is the first thing that shows glob and
+grep to a model, and it owes an honest tool count in `docs/DECISIONS.md`.
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -161,6 +161,38 @@ done. It sits on `FileStore` in `src/fs/store.ts`: walk `fs.stats()`, call
       running `glob()` over a real `FileStore` where an R2-spilled file matches
       identically to an inline one. Zero model tokens.
 
+- [x] **feat-012 — custom grep.** `src/fs/regex.ts` (a hand-written regular
+      expression engine) and `src/fs/grep.ts` (the search over the file table),
+      **no library** — `regex.ts` imports only `FsError`, `grep.ts` imports only
+      `./glob`, `./limits`, `./paths` and `./regex`, and neither contains a
+      `RegExp` or a regex literal. **Scoping calls feat-011's `glob()` itself**,
+      so a grep is scoped in the syntax a glob is scoped in and there is one
+      path matcher in the repo, not a second. The four decisions, all recorded
+      in `docs/DECISIONS.md` with reasoning: **(1) regex**, and a catastrophic
+      pattern is *impossible* rather than caught — the engine is an NFA with a
+      lockstep Pike simulation, O(program × input) on every input, with
+      backreferences and lookaround **refused at compile time by name** because
+      they are what would break that bound (a timeout was rejected as the answer
+      precisely because it turns a bad pattern into a partial *result*).
+      **(2) case-sensitive by default, caller-controlled** — deliberately unlike
+      glob, because glob matches paths that are a primary key and grep matches
+      content that is not. **(3) a 1000-line cap** whose truncation cannot be
+      missed: the return value is a record with a `complete` boolean that is
+      exactly "no skips and no caps", plus `skipped` naming every unsearched
+      file with a reason and `stoppedBy` naming the cap and where it hit.
+      **(4) R2-backed files ARE searched** — cheap-and-wrong is not recoverable
+      and correct-and-expensive is — with the cost bounded in **bytes**, so grep
+      still never branches on `storage` and the handoff's standing rule holds.
+      A match is a line, reported in code points *and* exact byte offsets; a
+      file with a NUL is skipped as `binary` rather than silently returning no
+      matches; invalid UTF-8 is searched but its byte offsets come back `null`
+      rather than approximate. `test/grep.test.ts`: **54 pass / 0 fail / 216
+      expect()**, including a match found **inside a 1 049 658-byte R2-spilled
+      file at byte 1 048 640** (with the spill read out of the row, not
+      asserted), the R2 `get` counted to prove the fetch happened, and a
+      20 000-pair differential test against `RegExp` as an oracle. Zero model
+      tokens.
+
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
       with this project is Dynamic Workers (1,000 unique/mo included, then
@@ -170,26 +202,28 @@ done. It sits on `FileStore` in `src/fs/store.ts`: walk `fs.stats()`, call
 
 ### What's In Progress
 
-- Nothing. feat-011 closed; no feature is `in-progress`.
+- Nothing. feat-012 closed; no feature is `in-progress`.
 
 ### What's Next
 
-1. **feat-012 (grep)** — hand-written, no library, documented behaviour. It
-   walks `fs.stats()` and calls `fs.read(path)`. **It should not learn whether a
-   file is inline or in R2** — `read()` hides that deliberately, and a search
-   that branched on `storage` would put the routing decision in two places
-   (feat-011 held this line; a test asserts a spilled file globs like an inline
-   one). feat-012 does have one honest question to answer and record: whether to
-   search R2-backed files at all, or skip them with a stated reason. Its
-   equivalent of feat-011's deliverable is the same shape — decide and **write
-   down** regex vs literal, case sensitivity, and the result cap, including what
-   is deliberately not supported.
-2. **feat-013 wires the tool surface** and owes an honest tool count in
-   `docs/DECISIONS.md`.
+1. **feat-013 (file tool surface)** — expose `read_file`, `write_file`,
+   `edit_file`, `list_dir`, `glob`, `grep`, `delete_path` to the model with
+   schemas and descriptions, and **count them honestly** in
+   `docs/DECISIONS.md`. Two things feat-012 hands it deliberately:
+   `GrepResult.complete` is a boolean the *model* must be shown, not one the
+   tool layer quietly swallows; and the caps (`limit`, `maxFileBytes`,
+   `maxTotalBytes`) are ceilings a caller may lower and cannot raise, which is
+   the right shape for options a model gets to fill in.
+2. **feat-013 is also the first time a model sees either matcher.** Whether the
+   glob syntax and the regex subset are the ones a model actually writes — or
+   whether it reaches for lookahead, `!(…)`, or expects `*.ts` to recurse — is
+   an open question, and a real answer there is an argument for changing the
+   contract, made there and recorded in `docs/DECISIONS.md`.
 3. **Verify deployed, not locally.** Unchanged and still the one process trap.
    feat-009 is the latest example: it was taken deployed precisely because
    local SQLite limits are not guaranteed to match production. The 10 s
-   eviction probe (feat-008) is the other.
+   eviction probe (feat-008) is the other. Neither feat-011 nor feat-012 has
+   ever run on workerd.
 4. **The demo recording is outstanding and is not an agent's job.** feat-021
    owns it. `public/client.html` is ready for it (cursor + rendered text persist
    in `localStorage` per thread; the secret is deliberately not persisted).
@@ -277,6 +311,20 @@ done. It sits on `FileStore` in `src/fs/store.ts`: walk `fs.stats()`, call
 - **No substitute for the Worker Loader.** `eval()` / `new Function()` were not
   used to route around the gate. They would have made the deploy succeed while
   making the architecture claim false, which AGENTS.md rules out explicitly.
+
+## Files Modified — session 10 (feat-012)
+
+- **New:** `src/fs/regex.ts` (hand-written NFA regex engine — parser, compiler,
+  Pike simulation), `src/fs/grep.ts` (the search over the file table),
+  `test/grep.test.ts` (54 tests).
+- **Changed:** `src/fs/index.ts` (exports `grep`, its types and its caps, plus
+  the engine), `docs/DECISIONS.md` (feat-012 entry — the four decisions with
+  reasoning, the supported/refused syntax tables, what a match returns, binary
+  and non-UTF-8 handling, and the acceptance run), `feature_list.json`
+  (feat-012 → `done` with evidence), `progress.md`, `session-handoff.md`.
+- **Not changed:** `src/fs/store.ts`, `src/fs/paths.ts`, `src/fs/limits.ts`,
+  `src/fs/glob.ts` — grep sits on all four without moving any of them. No route
+  was added and nothing was deployed: T2.4's check is unit tests.
 
 ## Files Modified — session 9 (feat-011)
 
@@ -415,6 +463,11 @@ done. It sits on `FileStore` in `src/fs/store.ts`: walk `fs.stats()`, call
       four payload digests identical in every environment. The threshold from
       both sides: exactly 1 MiB inline under a 1024-byte path, 1 MiB + 1 B to R2.
       Zero model tokens.
+- [x] feat-012 — custom grep, unit tests only (no measurement, nothing
+      deployed): 54 pass / 0 fail / 216 expect() in `test/grep.test.ts`, whole
+      suite 176 / 0 / 655 across 9 files, `bun run typecheck` clean. The
+      criterion's strong arm — a match inside an R2-spilled file — is met, and
+      the weak arm (large files skipped) is met too, as a reported option.
 - [x] feat-011 — custom glob, unit tests only (no measurement, nothing
       deployed). `bun test test/glob.test.ts` → **50 pass / 0 fail / 183
       expect()**. `**` across directory boundaries: five tests, matching at

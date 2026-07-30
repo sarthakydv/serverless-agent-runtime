@@ -2511,3 +2511,416 @@ pattern into SQL. The model has never seen this matcher — whether the document
 syntax is the syntax a model actually writes is feat-013's question, and if it
 turns out models reach for `!(…)` or expect `*.ts` to recurse, that is an
 argument for changing the contract, made there and recorded here.
+
+---
+
+## 2026-07-31 — Custom grep: four decisions, and the one that costs money (feat-012, T2.4)
+
+**Why this entry exists.** Like feat-011 it produces no benchmark and no resume
+number. What it produces is a *contract*, and one clause of that contract is
+load-bearing in a way glob's was not: **grep can return a partial answer.** glob
+either matches a path or does not, and its answer is bounded by the number of
+files. grep reads content, content is unbounded, and reading it can cost an R2
+`GET`. So every one of the four decisions the task names is really the same
+question asked four ways — *what happens at the edge, and does the caller find
+out?* feat-013 hands this to the model. An agent that searches a file tree and is
+quietly handed partial results will draw confident wrong conclusions and have no
+way to know it.
+
+**Hand-written, and checkable.** `src/fs/regex.ts` imports exactly one thing —
+`FsError` from `./paths`. `src/fs/grep.ts` imports four: `glob`/`GlobSource` from
+`./glob`, `SPILLOVER_THRESHOLD` from `./limits`, `FsError` from `./paths`, and
+the engine from `./regex`. Neither file contains a `RegExp`, a regex literal, or
+a call to `String.prototype.match`/`replace`. `package.json` has no matcher
+dependency and
+
+```
+$ find node_modules -maxdepth 3 -type d \( -name minimatch -o -name picomatch \
+    -o -name micromatch -o -name fast-glob -o -name glob -o -name globby \
+    -o -name braces -o -name nanomatch -o -name re2 -o -name xregexp \
+    -o -name regexpu-core -o -name ripgrep -o -name vscode-ripgrep \)
+(no output)
+```
+
+`RegExp` appears in `test/grep.test.ts` and nowhere else — as an *oracle*, which
+is the opposite of a dependency. See the differential test below.
+
+### Path semantics are feat-010's; scoping is feat-011's
+
+Nothing in `grep.ts` splits, joins, resolves or validates a path — the same line
+feat-011 held. Candidate files come from calling `glob()` itself: `include` is a
+glob pattern and `from` is glob's own base directory, both handed straight
+through. So a grep is scoped in exactly the syntax a glob is scoped in, refuses
+exactly the patterns a glob refuses (`include: "/../etc"` throws `FsError`), and
+there is **one** matcher for paths in this repo rather than a second one that
+could disagree. `include` defaults to `**`, and `kind: "file"` is what drops the
+directory rows the table also holds.
+
+### DECISION 1 — Regex, and a catastrophic pattern is impossible rather than caught
+
+**Regex, with `fixed: true` for literal search.** Both compile to the same
+program, so `fixed` is a parse mode and not a second matcher.
+
+The interesting half is the second clause of the question. The usual answer is a
+timeout, and a timeout is a bad answer *here specifically*: it converts a
+pathological pattern into a **partial search result**, which is the exact failure
+this feature exists to prevent. So the guarantee is structural instead:
+
+- The pattern compiles to an NFA program; matching is a Thompson/Pike
+  simulation that advances every live thread in lockstep over the input, with at
+  most one thread per program counter. **Worst case O(program × input), on every
+  input.** There is no string on which this engine takes exponential time,
+  because there is no construct in it that can backtrack.
+- The two constructs that would break that bound are **refused at compile time,
+  by name**: backreferences (`\1` — what makes regex matching NP-hard) and
+  lookaround (`(?=`, `(?<=` — needs a nested search). Refusing them is not a gap
+  in the implementation; it is the price of the bound.
+- Lazy quantifiers (`a*?`) are refused for a different reason: they express a
+  *preference* between matches of different lengths, and a parallel simulation
+  has no preference to express. Silently treating `a*?` as `a*` would answer a
+  question the caller did not ask.
+- Two compile caps stop the only remaining blow-up, which is program *size*:
+  `MAX_REPEAT = 1000` per `{m,n}` bound and `MAX_PROGRAM_SIZE = 4096`
+  instructions. `a{500}{500}` asks for 250 000 instructions from thirteen
+  characters; it is refused rather than allocated. Both are **design caps, not
+  measurements** — nothing was benchmarked to pick them.
+
+Consequence, written down because it is observable: matching is
+**leftmost-longest (POSIX)**, not leftmost-first (Perl). `/a|ab/` on `"ab"`
+returns `"ab"` here and `"a"` in `RegExp`. For grep — "which line, and where" —
+the difference shows up only in the reported length.
+
+| Supported | |
+|---|---|
+| literals, `.` | `.` is any code point; matching is per line, so it never meets a newline |
+| `[abc]` `[a-z]` `[^a]` `[]a]` `[a-]` | classes; `]` first and `-` last are literals, as in feat-011's glob |
+| `\d \D \w \W \s \S` | **ASCII**, inside and outside classes |
+| `\b \B` | word boundaries, ASCII word characters |
+| `^ $` | **line** anchors — matching is line-oriented |
+| `* + ? {m} {m,} {m,n}` | all greedy; there is no other kind here |
+| `\|`, `(…)`, `(?:…)` | alternation and grouping. **Nothing captures** — grep answers "where", not "what did group 2 hold" |
+| `\.` `\(` `\\` … | a backslash before punctuation makes it literal |
+| `\n \r \t \f \v` | the usual control escapes |
+
+| Refused, by name | Why |
+|---|---|
+| backreferences `\1` | makes matching NP-hard; refusing them buys the linear bound |
+| lookahead / lookbehind / named groups `(?…)` | needs a nested search this engine deliberately cannot do |
+| lazy quantifiers `*?` `+?` `??` `{m,n}?` | no preference to express under leftmost-longest |
+| `\p{L}`, `\uNNNN`, `\xNN` | Unicode property tables and numeric escapes; a table is data this repo has not measured |
+| `[[:alpha:]]` | same reason; `[a-z]` says what it means with no table |
+| capture groups as *output* | nothing to report them to |
+
+Malformed patterns throw `FsError` with a position: `*a` (nothing to repeat),
+`(a`, `a)`, `[abc`, `[z-a]` (reversed range — the same call feat-011 made, for
+the same reason: a class that matches nothing forever is worse than an error),
+`a{3,1}`, a trailing backslash, and the empty pattern. A `{` that is not a bound
+is an ordinary character, so `/^\s*{$/` compiles — that is a real search someone
+writes.
+
+**`\d`, `\w`, `\s` are ASCII and this is a decision, not an oversight.** The
+Unicode definitions are property tables that change between Unicode versions;
+there is no library here to carry one and hand-copying a table would be inventing
+data. A model that wants Unicode digits can write the range it means.
+
+### DECISION 2 — Case-sensitive by default, caller-controlled
+
+`caseInsensitive: false` unless the caller asks. **And this is deliberately
+different from glob, which is case-sensitive with no option at all.** The
+asymmetry has a reason: glob matches *paths*, which are `TEXT PRIMARY KEY` under
+SQLite's BINARY collation, so a case-folding glob would disagree with `stat()`
+about which files exist. grep matches *content*, where there is no key and no
+identity question — "find TODO however it is spelled" is a legitimate thing to
+want, and answering it cannot make a file appear or disappear.
+
+Folding is **simple and per code point**: a code point whose lowercase or
+uppercase form is more than one code point is left alone. So `É` matches `é`, and
+`ß` does **not** match `SS`. Full Unicode case folding is length-changing, and a
+length-changing fold would make the byte offsets this grep reports wrong. Being
+narrower is a documented limitation; being wrong about a position is a bug.
+
+Negation stays coherent under folding — `[^a]` does not match `A` — because the
+fold is applied to the class membership test and the complement is taken after.
+
+### DECISION 3 — A result cap of 1000 lines, and the result type makes truncation unmissable
+
+`MAX_MATCHES = 1000` matching lines per call. A **design cap**, not a
+measurement. feat-011 has *no* cap and this has one, and the reason is that a
+glob's output is bounded by the number of files while a grep's is bounded by the
+number of *lines*.
+
+**Silent truncation is the trap, so the return value is a record and never a bare
+array.** A caller cannot hold a capped result without holding the fact that it
+was capped:
+
+```ts
+{ pattern, matches, complete, skipped, stoppedBy,
+  candidates, filesSearched, filesMatched, bytesRead }
+```
+
+- `complete` is one boolean and it is exactly `skipped.length === 0 &&
+  stoppedBy.length === 0`. A test asserts that identity over five different calls
+  that exercise different paths through the function.
+- `stoppedBy` names the cap, the limit, **which file the search was inside when
+  it stopped** (`atPath`, or `null` if it stopped cleanly between files), and how
+  many candidate files were never opened at all.
+- `skipped` names **every** file that was not searched, individually, with a
+  reason. Nothing is elided or summarised.
+- A cap reached exactly at the end of the last file is **not** a truncation:
+  everything was searched and everything was reported, so `complete` stays true.
+
+Three further caps, all reported the same way and all design caps:
+`MAX_FILE_BYTES` (8 MiB, per file — a DO has a fixed memory limit),
+`MAX_TOTAL_BYTES` (64 MiB, per call — see decision 4), and `MAX_LINE_CHARS`
+(512 code points of a matching line come back). The byte caps are written as
+multiples of feat-010's *measured* spillover threshold rather than as invented
+byte counts, so the provenance chain stays visible.
+
+Every one of these is a **ceiling the caller may lower and cannot raise**. The
+options are handed to a model at feat-013, and `maxTotalBytes: 1e12` from a model
+is not a request anyone meant to grant. Tested: `limit: 1_000_000` yields
+`MAX_MATCHES` matches, and `maxFileBytes: Number.MAX_SAFE_INTEGER` still skips a
+file over `MAX_FILE_BYTES`.
+
+`MAX_LINE_CHARS` is the one truncation that is *not* an incomplete search — a
+minified bundle is one line of a million characters, and returning it whole would
+wreck a result far worse than the match cap does. When it bites, the window is
+centred a quarter of the budget ahead of the match, and both `textStart` (where
+the window begins, in code points) and `textTruncated` come back with it, so the
+caller can still place what it is looking at.
+
+### DECISION 4 — R2-backed files ARE searched, and grep still never branches on `storage`
+
+**Yes. By default, spilled files are read and searched, and the acceptance test
+finds a match inside one at an exact byte offset.**
+
+The reasoning, since this is the substantive one. The alternative — skip anything
+over the threshold — makes grep cheap and makes it a liar by default. The failure
+mode it produces is precisely the one feat-013 cannot tolerate: an agent greps a
+tree, gets zero hits from the file that actually contains the answer because that
+file happened to be 1.2 MiB, and concludes the string is not there. Correct by
+default and expensive on request is recoverable; cheap by default and wrong is
+not.
+
+The cost is real and is not waved away — one R2 `GET` per spilled file, per call.
+It is bounded three ways, all of which report themselves: `MAX_FILE_BYTES` per
+file, `MAX_TOTAL_BYTES` per call, and sequential reads in path order (a parallel
+fetch of a spilled tree would hold every file's bytes in the DO's heap at once,
+and path order makes "which files did the budget exclude" deterministic rather
+than a race).
+
+**The part worth keeping.** The session handoff's standing instruction was *do
+not branch on `storage`* — feat-010 routes inline-vs-R2 inside `FileStore` and
+feat-011 held that line. A cost decision about R2 looks like it must break it.
+It does not, and the resolution is exact rather than a dodge: **grep's controls
+are expressed in bytes, never in `storage`.** feat-010's routing rule *is* a size
+rule (`size <= SPILLOVER_THRESHOLD` → inline), so bounding bytes bounds R2
+fetches precisely, and
+
+```
+maxFileBytes: SPILLOVER_THRESHOLD   // == "inline files only"
+```
+
+is the spelling for "do not touch R2", said in the one unit the filesystem
+already has. `grep.ts` never reads `stat.storage`, and a `GrepMatch` carries no
+trace of where the bytes lived.
+
+That the fetch really happens — and really does not — is settled by **counting
+the bucket's `get` calls**, not by trusting the match list. A grep that found
+nothing and a grep that never looked are indistinguishable from matches alone,
+and telling them apart is the whole feature:
+
+```
+searched:              r2.gets == ["tenant/…/<sha256>"]   (1 fetch, 1 spilled file)
+maxFileBytes declined: r2.gets == []                       (no fetch, no bill)
+                       skipped == [{path:"/data/spilled.log",
+                                    size:1049658, reason:"file-too-large"}]
+                       complete == false
+```
+
+A **dangling R2 pointer** — a row whose object is missing — is reported as a
+`skipped` entry with reason `unreadable` and the underlying message, not thrown
+and not silently empty. One broken file must not fail a whole search, and must
+not vanish from it either.
+
+### What a match returns, and what happens to binary content
+
+**A match is a line**, and at most one match is reported per line — the
+leftmost-longest one. That is `grep`'s own behaviour and it is what makes the
+result cap mean something stable: `.` on a 200-character line would otherwise be
+200 "matches".
+
+**Two coordinate systems, on purpose.** `line`/`column` are for a model to read
+and quote; `lineByteOffset`/`matchByteOffset` are for a *tool* to act on, because
+feat-013's editor needs a byte and not a rendering.
+
+| field | |
+|---|---|
+| `line` | 1-based |
+| `column`, `matchLength` | 1-based / length, in **code points** — feat-011's `?` decision, applied here |
+| `lineByteOffset` | absolute byte offset of the line's first byte. **Always exact** |
+| `matchByteOffset`, `matchByteLength` | absolute, exact, **or `null`** — see below |
+| `text`, `textStart`, `textTruncated` | the line, or a window of it |
+| `lossy` | the line contained invalid UTF-8 |
+
+**No context lines.** A deliberate omission: context multiplies the payload, and
+it makes the result cap ambiguous (do context lines count against it?). The
+caller has `read_file` and now has an exact byte offset to use with it.
+
+**Lines are split on LF only, and one trailing CR is stripped** before matching.
+Stripping is what makes `$` mean end-of-line in a CRLF file rather than "before a
+CR I cannot see". A final line needs no terminator, and a trailing LF does not
+invent an empty last line.
+
+**Binary content exists in this filesystem and is not searched.** feat-004's own
+payload cycles all 256 byte values on purpose. The rule is `grep`'s: **a file
+containing a NUL byte is binary**, and it is skipped with reason `binary` — never
+silently returned as "no matches". It is a *heuristic* and is labelled one: a
+UTF-16 text file is full of NULs and reads as binary; a JPEG with no NUL reads as
+text and is searched as mojibake. Both outcomes are visible to the caller, the
+first as a skip and the second as matches on lines flagged `lossy`. Reading the
+file was still the cost of finding out, and `bytesRead` counts it.
+
+**Invalid UTF-8 without a NUL is searched**, decoded with U+FFFD. On such a line
+`matchByteOffset` and `matchByteLength` are **`null`, not approximate** — a
+replacement character's byte length has nothing to do with the bytes it replaced,
+so any number there would be a guess dressed as a position. `lineByteOffset`
+stays exact, because LF cannot occur inside a multi-byte sequence.
+
+**A UTF-8 BOM is content.** The decoders run with `ignoreBOM: true`, which
+despite its name means "do not strip it". Stripping would delete three bytes from
+the front of the first line while that line's offsets are computed from the
+decoded text — every offset on it would be three bytes wrong.
+
+### Acceptance — T2.4: unit tests, including a match inside an R2-spilled file
+
+```
+$ bun test test/grep.test.ts
+bun test v1.2.15 (df017990)
+
+test/grep.test.ts:
+(pass) the matcher — supported syntax > literals, and the match span is where it is [0.61ms]
+(pass) the matcher — supported syntax > . is any code point [0.10ms]
+(pass) the matcher — supported syntax > character classes, ranges, negation [0.20ms]
+(pass) the matcher — supported syntax > quantifiers, including counted repetition [0.25ms]
+(pass) the matcher — supported syntax > alternation and grouping, with (?:…) as a synonym [0.12ms]
+(pass) the matcher — supported syntax > anchors are line anchors, because matching is per line [0.03ms]
+(pass) the matcher — supported syntax > \b and \B are word boundaries [0.19ms]
+(pass) the matcher — supported syntax > \d \w \s and their complements
+(pass) the matcher — supported syntax > a backslash before punctuation makes it literal [0.05ms]
+(pass) the matcher — supported syntax > leftmost-LONGEST, not leftmost-first — the price of not backtracking
+(pass) the matcher — supported syntax > the alphabet is code points, as feat-011's `?` is [0.06ms]
+(pass) the matcher — supported syntax > case folding is opt-in, and is per code point [0.13ms]
+(pass) the matcher — supported syntax > fixed mode is the same engine with every character a literal [0.11ms]
+(pass) the matcher — what it refuses, and that it says so by name > backreferences — the construct the linear-time guarantee is bought with [0.13ms]
+(pass) the matcher — what it refuses, and that it says so by name > lookaround and named groups
+(pass) the matcher — what it refuses, and that it says so by name > lazy quantifiers — meaningless under leftmost-longest, so not accepted [0.04ms]
+(pass) the matcher — what it refuses, and that it says so by name > unsupported escapes are named rather than silently dropped
+(pass) the matcher — what it refuses, and that it says so by name > malformed patterns [0.06ms]
+(pass) the matcher — what it refuses, and that it says so by name > an empty pattern is refused, exactly as an empty glob pattern is [0.02ms]
+(pass) the matcher — what it refuses, and that it says so by name > the caps refuse to compute the blow-up rather than computing it [0.73ms]
+(pass) the matcher — what it refuses, and that it says so by name > a brace that is not a bound is an ordinary character, not an error [0.04ms]
+(pass) linear time by construction — these tests finish, or the claim is false > (a+)+$ against a non-matching string: exponential in a backtracker [0.21ms]
+(pass) linear time by construction — these tests finish, or the claim is false > (a|a)* and (a*)* — the other two standard blow-ups
+(pass) linear time by construction — these tests finish, or the claim is false > nested counted repetition, up to the program cap, still runs in one pass [18.28ms]
+(pass) differential — 20 000 generated (pattern, subject) pairs vs RegExp > agree on whether there is a match, and on where it starts [119.05ms]
+(pass) grep over the file table > finds a match, and reports it in both coordinate systems [1.09ms]
+(pass) grep over the file table > column counts code points; the byte offset counts bytes [0.24ms]
+(pass) grep over the file table > results are ordered by path then line, over whole rows of the table [0.19ms]
+(pass) grep over the file table > a non-matching pattern returns nothing, completely [0.13ms]
+(pass) grep over the file table > scoping is feat-011's glob, not a second path syntax [0.43ms]
+(pass) grep over the file table > directories are not searched — they are rows, but they have no content [0.20ms]
+(pass) grep over the file table > one match per line, leftmost — a line is reported once [0.14ms]
+(pass) grep over the file table > case sensitivity is the default and the opt-out is per call [0.22ms]
+(pass) grep over the file table > fixed mode searches for the characters, not for a pattern [0.22ms]
+(pass) grep over the file table > line splitting: LF only, a trailing CR is stripped, no phantom last line [0.42ms]
+(pass) grep over the file table > a pattern that matches the empty string matches every line, and says so [0.14ms]
+(pass) grep over the file table > a very long line comes back as a window, positioned near the match [1.13ms]
+(pass) grep over the file table > bad option values are refused rather than coerced [0.20ms]
+(pass) R2-backed files ARE searched — feat-012's fourth decision > the file really is an R2 pointer — read out of the row, not asserted [0.14ms]
+(pass) R2-backed files ARE searched — feat-012's fourth decision > a match is found INSIDE the spilled file, at an exact byte offset [43.15ms]
+(pass) R2-backed files ARE searched — feat-012's fourth decision > the R2 GET happened — the cost of that decision, counted [40.90ms]
+(pass) R2-backed files ARE searched — feat-012's fourth decision > grep's match record carries no trace of where the bytes lived [41.10ms]
+(pass) R2-backed files ARE searched — feat-012's fourth decision > the caller can decline the cost — and is TOLD which files it declined [0.49ms]
+(pass) R2-backed files ARE searched — feat-012's fourth decision > the byte budget bounds a whole call, and names every file it excluded [43.12ms]
+(pass) R2-backed files ARE searched — feat-012's fourth decision > a dangling R2 pointer is reported, not thrown and not silently empty [0.34ms]
+(pass) R2-backed files ARE searched — feat-012's fourth decision > the per-file ceiling cannot be raised by the caller, only lowered [7.76ms]
+(pass) binary and non-UTF-8 content, which this filesystem really holds > a file containing NUL is skipped as binary — and the caller is told [0.49ms]
+(pass) binary and non-UTF-8 content, which this filesystem really holds > invalid UTF-8 without a NUL is searched, and every offset stays honest [0.29ms]
+(pass) binary and non-UTF-8 content, which this filesystem really holds > a UTF-8 BOM is content, so it does not shift the offsets behind it [0.19ms]
+(pass) a capped result is never mistakable for a complete one > the match cap stops the search, and every part of that is reported [0.13ms]
+(pass) a capped result is never mistakable for a complete one > stopping between files is reported too, with no file named [0.12ms]
+(pass) a capped result is never mistakable for a complete one > a cap that is reached exactly at the end is not a truncation [0.11ms]
+(pass) a capped result is never mistakable for a complete one > the match cap is a ceiling the caller can lower but not raise [0.72ms]
+(pass) a capped result is never mistakable for a complete one > `complete` is exactly `no skips and no caps`, on every path through [0.39ms]
+
+ 54 pass
+ 0 fail
+ 216 expect() calls
+Ran 54 tests across 1 files. [369.00ms]
+```
+
+**The acceptance criterion, by hand.** The task's check is *"a match inside an
+R2-spilled file, or an explicit documented reason large files are skipped"*. This
+delivers the first, and delivers the second as an option with a test proving the
+caller is told.
+
+`/data/spilled.log` is 1 049 658 bytes — 16 385 lines of 64 bytes (1 048 640,
+already past the 1 MiB threshold) plus a needle line and a tail. That it really
+spilled is read **out of the row**, following feat-010's rule that the check must
+inspect rather than assert:
+
+```
+storage == "r2"   content == null   r2_key is a string   size > SPILLOVER_THRESHOLD
+```
+
+and the match inside it is asserted whole, not merely as "found something":
+
+```
+{ path: "/data/spilled.log", line: 16386, column: 1, matchLength: 12,
+  lineByteOffset: 1048640, matchByteOffset: 1048640, matchByteLength: 12,
+  text: "needle-in-r2 here", textStart: 0, textTruncated: false, lossy: false }
+complete: true
+```
+
+A byte offset of 1 048 640 is past the spillover threshold by construction — that
+number cannot come from an inline row.
+
+**The differential test.** 20 000 generated (pattern, subject) pairs from a fixed
+LCG, compared against the platform's `RegExp` as an oracle: identical on *whether*
+a match exists and on *where it starts*, and our end never shorter than
+`RegExp`'s. Zero mismatches. Two wider ad-hoc runs of the same generator (not
+committed, run this session) covered **180 000** pairs over the base alphabet and
+a further **72 840** with `\d \w \s \b` and mixed subjects, also with zero
+mismatches. Hand-picked examples only check the cases their author thought of;
+this is what makes "hand-written" defensible rather than merely brave.
+
+Whole suite after the feature: `bun run typecheck` clean, `bun test` **176 pass /
+0 fail / 655 expect() calls** across 9 files, up from 122 / 0 / 439 across 8.
+
+**Cost:** zero model tokens. Nothing in feat-012 reaches the provider.
+
+**What this does NOT establish.**
+
+- **No measurement of any kind.** Nothing here is timed as a benchmark. The
+  per-test milliseconds above are Bun's own test output on this laptop, not a
+  performance claim; `(a+)+$` against 200 `a`s finishing inside a 0.21 ms test is
+  evidence that the exponential blow-up is absent, not a throughput number.
+- **Never run inside a Durable Object.** Same caveat feat-011 carries: this is
+  pure TypeScript over bytes and strings and touches no binding except through
+  `FileStore`, but "passes under Bun" is not "ran on workerd". The first deployed
+  exercise will be feat-013's.
+- **The R2 cost is bounded, not measured.** No latency and no dollar figure for a
+  `GET` on a spilled file — `MAX_TOTAL_BYTES` is a design cap chosen to be a
+  bound, not a number that came from a bill. What a grep over a large spilled
+  tree actually costs is unmeasured, and feat-017 should record it before any
+  eval sweep leans on search.
+- **No performance work.** `grep()` reads whole files into memory and walks every
+  candidate row; there is no index, no prefilter (not even a cheap literal
+  substring pre-scan before the NFA), and no streaming. The bound is O(program ×
+  bytes) by construction, which is an argument from the code.
+- **The model has never seen this syntax.** Whether the documented subset is the
+  subset a model actually writes — whether it reaches for lookahead, or expects
+  `\d` to be Unicode — is feat-013's question. If it turns out models write
+  patterns this refuses, that is an argument for changing the contract, made
+  there and recorded here.
