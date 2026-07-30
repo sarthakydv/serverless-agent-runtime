@@ -13,6 +13,7 @@ import {
   type FileStat,
   type FsCheckResult,
 } from "./fs";
+import { runCode, type RunJsResult } from "./code-mode";
 import { runSpike, type SpikeResult } from "./isolate";
 import { resolveModel } from "./model";
 import { R2_SPIKE_PREFIX, roundTrip, type R2RoundTripResult } from "./r2";
@@ -267,7 +268,29 @@ export class AgentThread extends DurableObject<Env> {
    * fill in to reach another thread's rows.
    */
   private buildTools(): AgentTool<any>[] {
-    return createThreadTools(this.fs, (text) => this.recordEcho(text));
+    return createThreadTools(
+      this.fs,
+      (text) => this.recordEcho(text),
+      this.env.LOADER,
+    );
+  }
+
+  /**
+   * feat-014 — run one piece of source in a fresh isolate, with no model
+   * involved.
+   *
+   * The same call `run_js` makes, reachable over HTTP so the sandbox's
+   * behaviour can be measured without spending a single token: what a syntax
+   * error reports, whether `console.log` survives the boundary, whether
+   * `envKeys` is still empty, whether outbound `fetch` is really blocked. It is
+   * to `run_js` what `/spike` is to the Worker Loader, and it exists for the
+   * same reason — evidence should be cheap enough to re-take.
+   *
+   * It creates a billable Dynamic Worker per call, which is why it is behind
+   * the shared-secret gate along with everything else except `/health`.
+   */
+  runJs(code: string, input?: string): Promise<RunJsResult> {
+    return runCode(this.env.LOADER, code, input);
   }
 
   /**

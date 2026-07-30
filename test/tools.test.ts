@@ -80,6 +80,26 @@ function bucket(): FsBucket & { store: Map<string, Uint8Array> } {
   };
 }
 
+/**
+ * A Worker Loader that refuses to be used.
+ *
+ * The registry tests below only ask what `run_js` *is* — its name, its schema,
+ * its execution mode — and never call it, so a loader that throws is the honest
+ * stand-in: if one of them ever starts executing code, this fails loudly instead
+ * of quietly asserting against a mock. `test/code-mode.test.ts` has the loader
+ * that answers, and the deployed `/run` route has the one that is real.
+ */
+function unusedLoader(): WorkerLoader {
+  return {
+    get() {
+      throw new Error("the loader was not supposed to be used by this test");
+    },
+    load() {
+      throw new Error("the loader was not supposed to be used by this test");
+    },
+  } as unknown as WorkerLoader;
+}
+
 let fs: FileStore;
 let tools: AgentTool<any>[];
 let calls = 0;
@@ -137,22 +157,26 @@ describe("the surface itself — what the model is handed", () => {
   });
 
   test("the thread's registry counts the file tools apart from the rest", () => {
-    const registry = describeTools(createThreadTools(fs, () => 1));
+    const registry = describeTools(createThreadTools(fs, () => 1, unusedLoader()));
 
-    // The number T2.5 asks for, and the reason it is two numbers: `echo` is
-    // feat-005's diagnostic, not part of the file surface, and rounding the
-    // count up by including it would be exactly the dishonesty being avoided.
+    // The number T2.5 asks for, and the reason it is more than one number:
+    // `echo` is feat-005's diagnostic and `run_js` is feat-014's sandbox.
+    // Neither is part of the file surface, and rolling them into one total
+    // would be exactly the dishonesty being avoided. The authority is still
+    // `GET /thread/:id/tools` on a running Durable Object; this asserts that
+    // the array it describes is the one this function builds.
     expect(registry.fileTools).toBe(7);
-    expect(registry.other).toEqual(["echo"]);
-    expect(registry.total).toBe(8);
+    expect(registry.other).toEqual(["run_js", "echo"]);
+    expect(registry.total).toBe(9);
     expect(registry.tools.map((tool) => tool.name)).toEqual([
       ...FILE_TOOL_NAMES,
+      "run_js",
       "echo",
     ]);
   });
 
   test("every tool and every parameter carries a description", () => {
-    for (const tool of describeTools(createThreadTools(fs, () => 1)).tools) {
+    for (const tool of describeTools(createThreadTools(fs, () => 1, unusedLoader())).tools) {
       expect(tool.description.length).toBeGreaterThan(40);
       const schema = tool.parameters as {
         properties: Record<string, { description?: string }>;
@@ -175,12 +199,36 @@ describe("the surface itself — what the model is handed", () => {
     }
   });
 
+  test("run_js executes sequentially too, and that is a choice", () => {
+    // `run_js` is the one tool where sequential is not forced by a shared
+    // resource: in feat-014 the sandbox has no filesystem, so two isolates
+    // could safely run at once. It is declared sequential anyway — see
+    // src/tools/run-js.ts for the three reasons — and this test exists so that
+    // relaxing it later is a deliberate edit rather than a quiet drift.
+    const thread = createThreadTools(fs, () => 1, unusedLoader());
+    const runJs = thread.find((tool) => tool.name === "run_js");
+    expect(runJs?.executionMode).toBe("sequential");
+
+    // And the honest edge, asserted rather than glossed: `echo` declares no
+    // mode at all. It is harmless — one atomic UPSERT, and any batch that also
+    // contains a file tool or `run_js` is already sequential because of them —
+    // but "every tool on this surface declares sequential" would be a false
+    // sentence, so this test says what is actually true instead.
+    const modes = Object.fromEntries(
+      thread.map((tool) => [tool.name, tool.executionMode ?? null]),
+    );
+    expect(modes["echo"]).toBeNull();
+    expect(
+      thread.filter((tool) => tool.executionMode === "sequential"),
+    ).toHaveLength(8);
+  });
+
   test("no tool takes a tenant, a bucket, a key or a storage location", () => {
     // The structural half of the isolation claim at this layer. Not a lint: if a
     // parameter like this ever appears, the model can name something the Durable
     // Object's constructor was supposed to be the only one to name.
     const forbidden = ["tenant", "bucket", "r2", "key", "secret", "storage"];
-    for (const tool of describeTools(createThreadTools(fs, () => 1)).tools) {
+    for (const tool of describeTools(createThreadTools(fs, () => 1, unusedLoader())).tools) {
       for (const parameter of tool.parameterNames) {
         for (const word of forbidden) {
           expect(parameter.toLowerCase()).not.toContain(word);

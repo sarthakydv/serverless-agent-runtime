@@ -27,6 +27,10 @@ const THREAD_ACTIONS = [
   // feat-013. Read-only, spends no model tokens, and reports the tool array the
   // DO would hand the model — the evidence behind T2.5's "count them honestly".
   "tools",
+  // feat-014. POST source, get back what the isolate did with it. The same call
+  // `run_js` makes, with no model in the loop, so the sandbox's behaviour can be
+  // measured for zero tokens. Creates a billable Dynamic Worker per call.
+  "run",
 ] as const;
 
 function isThreadAction(value: string): value is ThreadAction {

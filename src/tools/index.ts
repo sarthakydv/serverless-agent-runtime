@@ -2,6 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { FileStore } from "../fs";
 import { createFileTools, FILE_TOOL_NAMES } from "./files";
 import { createEchoTool } from "./echo";
+import { createRunJsTool } from "./run-js";
 
 /**
  * The tool registry (feat-013), and the honest count.
@@ -27,7 +28,11 @@ import { createEchoTool } from "./echo";
  *   really executed in the DO. Those routes still read `echoCalls`, so removing
  *   it would break earlier evidence to make a count rounder. It is counted
  *   separately for exactly that reason — see {@link ToolRegistry.fileTools}.
- * - **`run_js`** is feat-014's and is not here yet.
+ * - **`run_js`** — feat-014's. Code mode: model-written source in a fresh V8
+ *   isolate through the Worker Loader. Also not a file tool, and for a sharper
+ *   reason than `echo` is not — it is the one tool on this surface that does not
+ *   close over the {@link FileStore} at all, because in feat-014 the sandbox has
+ *   no filesystem. It counts in `other` alongside `echo`.
  */
 
 /** One tool as it was handed to the model. Schemas included, not summarised. */
@@ -58,13 +63,22 @@ export interface ToolRegistry {
  *
  * `recordEcho` is the Durable Object's own counter, passed in rather than
  * reached for, so this module holds no state and the DO stays the only thing
- * that writes to storage.
+ * that writes to storage. `loader` is passed the same way and for the same
+ * reason: the Worker Loader binding is reached through the Durable Object's
+ * `env`, and handing it in here keeps this module free of any binding of its
+ * own. It is the raw binding — the *sandbox* never sees it, only the DO-side
+ * code in `src/code-mode.ts` that calls it.
  */
 export function createThreadTools(
   fs: FileStore,
   recordEcho: (text: string) => number,
+  loader: WorkerLoader,
 ): AgentTool<any>[] {
-  return [...createFileTools(fs), createEchoTool(recordEcho)];
+  return [
+    ...createFileTools(fs),
+    createRunJsTool(loader),
+    createEchoTool(recordEcho),
+  ];
 }
 
 /**
@@ -129,3 +143,8 @@ export {
   type WriteFileDetails,
 } from "./files";
 export { createEchoTool, type EchoDetails } from "./echo";
+export {
+  createRunJsTool,
+  NO_OUTPUT_NOTE,
+  SANDBOX_ERROR_PREFIX,
+} from "./run-js";

@@ -26,7 +26,11 @@ Format:
       is the 2-column case — see the correction entry at the end of this file.
       **Consumed by feat-010:** `SPILLOVER_THRESHOLD = 1 << 20` in
       `src/fs/limits.ts`, verified on both sides of the boundary, deployed.
-- [ ] Final tool count and the justification for each (T2.5)
+- [ ] Final tool count and the justification for each (T2.5) — **not final until
+      the surface stops growing.** Read out of `GET /thread/:id/tools` on the
+      running Durable Object, never written down: **8** after feat-013 (7 file +
+      `echo`), **9** after feat-014 (7 file + `run_js` + `echo`). feat-015 adds
+      capabilities to `run_js` rather than tools, so 9 is expected to hold.
 - [ ] Isolate cold start (T4.3)
 - [ ] End-to-end turn latency (T4.3)
 - [ ] Pass rates: constrained vs open-ended, per model tier (T4.3)
@@ -3205,3 +3209,506 @@ Whole suite after the feature: `bun run typecheck` clean, `bun test` **230 pass 
   call, and feat-007's and feat-008's results stand exactly as recorded. Whoever
   records the feat-021 demo should know the two fields can disagree, and by
   how much.
+
+---
+
+## 2026-07-31 — feat-014: `run_js` through the Worker Loader
+
+Code mode. `src/isolate.ts` proved the binding works with a string this
+repository wrote; this feature makes the string come from a language model. Two
+new files carry it — `src/code-mode.ts` (the isolate harness and the Durable
+Object side of the call) and `src/tools/run-js.ts` (the tool) — plus
+`POST /thread/:id/run`, which drives the sandbox with no model in the loop.
+
+**Everything below was measured on the deployed Worker.** Not out of caution:
+`docs/DECISIONS.md` already records local `wrangler dev` reporting a 15 483 B
+median SSE block where the deployed Worker read 201 B, two orders of magnitude
+apart, and feat-003 took its `callsInThisIsolate: 1` / `envKeys: []` evidence
+deployed for the same reason. Shipped version
+`026b4729-8679-42f9-992e-64953dbf263f`.
+
+### The tool count, re-read rather than written down
+
+`GET /thread/:id/tools` on the running Durable Object, which is the same array
+`runTurn` hands the model, described rather than executed:
+
+```
+before (version 9aae53e6-210c-4659-b01a-2e41d880b895)
+  total 8 = 7 file + 1 other (echo)
+
+after  (version 026b4729-8679-42f9-992e-64953dbf263f)
+  tools   9 total = 7 file + 2 other (run_js, echo)
+          read_file, write_file, edit_file, list_dir, glob, grep, delete_path, run_js, echo
+```
+
+**Nine.** feat-013's instruction was to re-read the count out of the route rather
+than maintain it in prose, and the two readings above are pastes of that route
+before and after this feature.
+
+### DECIDED: `run_js` declares `executionMode: "sequential"` — and it costs something
+
+feat-013 measured that glm-4.7 emits a whole plan as one batch of tool calls and
+that pi runs a batch under `Promise.all` unless a tool in it declares itself
+sequential. All seven file tools declare it, and **one such tool makes the whole
+batch sequential**, so this flag only decides what happens in a batch of nothing
+but `run_js` calls.
+
+In feat-014 that batch would be safe to run concurrently: each call is its own
+isolate, they share no state, and the sandbox has no filesystem. So sequential is
+giving up real concurrency. Taken anyway, for three reasons:
+
+1. **feat-015 makes it mandatory.** `ctx.fs` turns `run_js` into a mutator of the
+   same `FileStore` the file tools race over. A flag that has to flip from unsafe
+   to safe later is a flag that gets forgotten — and the failure it would cause
+   is the one feat-013 already observed once (seven results returning in an order
+   unrelated to the order requested).
+2. **Ordering is what the transcript is for.** feat-017's harness reads the
+   `events` table to decide what happened in a run. An interleaving nobody can
+   untangle is a measurement nobody can trust.
+3. **It should be a property of the surface, not of a batch's contents.** "Tool
+   calls happen in the order the model wrote them" is either true of this agent
+   or true only when the model happened to include a file tool.
+
+**The cost, stated:** several independent `run_js` calls in one assistant message
+run one after another and their isolate time adds. Nothing here has measured a
+model doing that — in the acceptance runs glm-4.7 emitted exactly one `run_js`
+call per turn.
+
+**The honest edge, found while asserting it:** `echo` declares no execution mode
+at all. feat-013's write-up said "all seven declare sequential", which was true
+of the seven and was never a claim about the whole surface. It is harmless — one
+atomic UPSERT, and any batch containing a file tool or `run_js` is already
+sequential because of them — but `test/tools.test.ts` now asserts the true shape
+(8 of 9 declare it, `echo` is the exception) rather than a rounder sentence.
+
+### ⚠️ CORRECTION: it runs JavaScript, not TypeScript
+
+`docs/PLAN.md`, `docs/ARCHITECTURE.md` and this feature's own description all say
+"model-generated TypeScript". **That was aspirational and it is wrong.** The
+Worker Loader's module types are `js`, `cjs`, `text`, `data`, `json`, `py` and
+`wasm` (`@cloudflare/workers-types/experimental`, `WorkerLoaderModule`) — there
+is no `ts`. Measured deployed rather than inferred from the type:
+
+```
+POST /thread/:id/run  {"code":"export default (input: string): number => input.length;"}
+{"ok":false,"resultType":"undefined","logs":[],
+ "error":{"name":"SyntaxError","message":"Unexpected token ':'", ...},
+ "failedAt":"load","elapsedMs":2,"callsInThisIsolate":0,"envKeys":[]}
+```
+
+**No type-stripping step was added.** Writing a TypeScript compiler into the
+sandbox path to make a sentence in a plan document true would be the wrong trade,
+and AGENTS.md's rule against silently substituting an approach cuts both ways —
+the approach here is unchanged, so the *documentation* moves. The tool's schema
+now tells the model plainly: *"Standard JavaScript only — no TypeScript type
+annotations, no imports, no require."* The feature keeps the name `run_js`, which
+was always the accurate one. `docs/ARCHITECTURE.md` is corrected.
+
+### MEASURED, deployed: what the sandbox actually does
+
+`bun scripts/sandbox-probe.ts <host>` — 21 probes, one billable Dynamic Worker
+each, **zero model tokens**. This is the half of `run_js` that no unit test can
+reach: there is no Worker Loader under `bun test`, so a fake would only prove
+things about the fake. Raw output, trimmed to the fields that carry the finding:
+
+```
+a value comes back
+  {"ok":true,"result":6529.63,"resultType":"number","elapsedMs":63,"callsInThisIsolate":1,"envKeys":[]}
+
+async is awaited
+  {"ok":true,"result":"awaited","resultType":"string","elapsedMs":6,...}
+
+input arrives as the argument                      (input: 33 chars of CSV)
+  {"ok":true,"result":{"chars":33,"first":"sensor-001,7"},...}
+
+console.log crosses the boundary
+  {"ok":true,"result":"done","logs":[
+     {"level":"log","text":"at module scope"},
+     {"level":"log","text":"one 2 {\"three\":true} [4]"},
+     {"level":"warn","text":"careful"},
+     {"level":"error","text":"bad"}],...}
+
+a thrown error is reported with its stack
+  {"ok":false,"error":{"name":"TypeError","message":"rows.reduce is not a function",
+    "stack":"TypeError: rows.reduce is not a function\n    at default (user.js:3:15)\n    at Object.fetch (main.js:67:22)"},
+   "failedAt":"run",...}
+
+logs survive the throw that follows them
+  {"ok":false,"logs":[{"level":"log","text":"parsed 3 rows"}],
+   "error":{"name":"Error","message":"deliberate","stack":"...at default (user.js:3:9)..."},"failedAt":"run",...}
+
+source that does not parse
+  {"ok":false,"error":{"name":"SyntaxError","message":"Unexpected end of input"},
+   "failedAt":"load","callsInThisIsolate":0,...}
+
+no default export
+  {"ok":false,"error":{"name":"TypeError","message":"your code must have a default export, and it must be a function"},"failedAt":"run",...}
+
+a default export that is not a function
+  {"ok":false,"error":{"name":"TypeError","message":"the default export must be a function, not a number"},...}
+
+the isolate's env
+  {"ok":true,"result":{"globalKeys":[],"hasProcess":"undefined"},"envKeys":[],...}
+
+outbound fetch
+  {"ok":true,"result":{"reached":false,"error":"Error: This worker is not permitted to
+    access the internet via global functions like fetch(). It must use capabilities
+    (such as bindings in 'env') to talk to the outside world."},...}
+
+state does not survive to the next call    -> result 1
+…and the next call cannot see it           -> result 1     (a reused isolate would read 2)
+
+real work: the acceptance task's arithmetic
+  {"ok":true,"result":{"total":"136.48","above50":1,"max":"sensor-001"},
+   "logs":[{"level":"log","text":"rows 3"}],"elapsedMs":5,...}
+```
+
+Four things these establish that were previously only designed:
+
+- **`console.log` really crosses the isolate boundary**, including a call at the
+  model's module scope, which is what the `import()` being dynamic buys.
+- **A stack trace points at the model's own line.** `at default (user.js:3:15)` —
+  line 3 of what the model wrote. This is the payoff for loading the model's
+  source as its own module instead of concatenating it into the harness; a
+  concatenated build would have offset every line by the harness's length.
+- **`envKeys: []` and `callsInThisIsolate: 1` on all 21 probes**, and on every
+  execution the acceptance runs made. feat-002 and feat-003 established these
+  once each; carrying them in every result means the claim is re-taken by every
+  call rather than by one measurement on one day.
+- **The sandbox has no network.** `globalOutbound: null` produces workerd's own
+  refusal, quoted above. This is not feat-015 — no capability stub exists yet —
+  it is the honest default until one does.
+
+**Timing, and what it is not.** First call on a cold thread 678 ms and 63 ms in
+the two probe runs; warm calls 4–9 ms across all 21. **Not a resume number.**
+n is small, one client location, and cold DO wake is not separated from isolate
+creation. feat-019 owns isolate cold start and has to measure it properly.
+
+### ⚠️ FOUND BY MEASURING: a returned `Map` was a wrong answer wearing a right one's clothes
+
+The first probe run, against version `93768e6d-5a53-4004-9822-7f3fe10fda85`:
+
+```
+an unserializable return value        code: export default () => new Map([['a', 1]]);
+  {"ok":true,"result":{},"resultType":"object","error":null,"failedAt":null,...}
+```
+
+`JSON.stringify(new Map([['a',1]]))` **does not throw** — it returns `"{}"`. So
+the model would have been handed `ok: true` and an empty object, and told nothing.
+That is the exact failure mode this project's file tools were built to prevent
+(feat-012/feat-013: *"a partial answer must be impossible to mistake for a whole
+one"*), reappearing in a new place, and it was invisible to code review — the
+`try/catch` around the serialization looked correct and was.
+
+**Fixed, and the fix is three branches because there are three distinct
+failures.** A cycle or a `BigInt` throws; a function or a symbol makes
+`JSON.stringify` return `undefined`; a `Map`, a `Set` or any object whose data is
+not in its own enumerable properties serializes cleanly to `{}`. The last is
+detected by `text === "{}"` **and** the value's prototype not being
+`Object.prototype`. Re-measured on the shipped version:
+
+```
+a returned Map        {"ok":false,"resultType":"object","error":{"name":"NotSerializable",
+  "message":"your function returned a Map, which JSON turns into an empty object, so its
+   contents would be lost silently. Convert it first — Object.fromEntries(map) for a Map,
+   [...set] for a Set."},"failedAt":"run",...}
+
+a returned function   {"ok":false,"resultType":"function","error":{"name":"NotSerializable",
+  "message":"your function returned a function, which cannot be sent back. ..."},...}
+
+a returned BigInt     {"ok":false,"resultType":"bigint","error":{"name":"NotSerializable",
+  "message":"...cannot be converted to JSON (Do not know how to serialize a BigInt)..."},...}
+
+a cycle               {"ok":false,"error":{"name":"NotSerializable",
+  "message":"...(Converting circular structure to JSON --> starting at object with
+   constructor 'Object' --- property 'self' closes the circle)..."},...}
+```
+
+**The residual limit, recorded rather than left to be discovered.** The check is
+top-level only. A `Map` nested inside a returned object still vanishes quietly,
+measured on the shipped version:
+
+```
+export default () => ({ counts: new Map([['a', 1]]), n: 2 });
+  {"ok":true,"result":{"counts":{},"n":2},"failedAt":null,...}
+```
+
+A deep walk of the returned value would catch it and was not built: it costs a
+traversal on every successful run, and no measurement in this repository says a
+model does this. If feat-018 shows one doing it, that is the argument for
+changing the contract on purpose.
+
+### DECIDED: a sandbox error is a returned result, not a thrown tool failure
+
+pi's `AgentTool` contract says *"throw on failure instead of encoding errors in
+`content`"*, and all seven file tools obey it. `run_js` does not, for errors
+inside the model's own code, and the reason is mechanical rather than stylistic:
+a throw is converted by the agent loop into an error result of its own making,
+which carries the message and **discards `details`** — and `details` is where the
+captured `console.log` output lives.
+
+The `logs survive the throw that follows them` probe above is the whole argument:
+a model that printed `parsed 3 rows` and then crashed needs both halves. So a
+failed run returns normally with `ok: false`, the logs intact, and text that
+starts with `SANDBOX ERROR:` — the same device as feat-013's `INCOMPLETE RESULT:`
+and for the same reason, that the JSON body of a failed run looks structurally
+identical to a successful one.
+
+What still throws is tool *misuse*: an empty `code` argument. Nothing executed,
+no isolate created, nothing to report from inside one — and a billable Dynamic
+Worker not created.
+
+### DECIDED: the sandbox has no filesystem in feat-014, and the model bridges it
+
+`ctx.fs`, `ctx.http` and `ctx.log` are feat-015's capability stubs and were **not**
+built here. So in this feature `run_js` is data-in / result-out: the model calls
+`read_file`, passes the text through the `input` parameter, and reads the return
+value. `input` is a plain string rather than arbitrary JSON — one unambiguous
+JSON Schema type, and it removes the escaping mistakes that inlining a 2 KB CSV
+into a code literal would invite. A model that wants structure passes JSON and
+parses it inside.
+
+This is a real limit of feat-014 and it bounds what the acceptance check proves:
+it shows the model computing rather than guessing, not the sandbox reaching the
+filesystem.
+
+### The system prompt was deliberately left alone
+
+`SYSTEM_PROMPT` still says nothing about `run_js` or about computing rather than
+guessing. Adding *"use run_js for arithmetic"* would have made the acceptance
+check partly a test of the prompt. The only place the model is told what the tool
+is for is the tool's own description, where it reads it next to the call it is
+about to make — and the acceptance run below shows that was enough.
+
+### ACCEPTANCE — "solves an arithmetic-over-a-file task by writing code, not by guessing"
+
+`bun scripts/code-check.ts <host> <thread> --arm plain|forbidden --model glm-4.7`.
+
+The task: write a fixed 120-row CSV of two-decimal readings to
+`/data/readings.csv`, then report **(1)** the sum to two decimal places,
+**(2)** how many rows exceed 50, **(3)** the sensor id of the largest value.
+The data is generated by a seeded PRNG so every arm gets byte-identical input,
+and **ground truth is recomputed from the content in the `write_file` arguments
+the Durable Object actually executed**, not from the generator — the same method
+feat-013 used, and it earned its keep below.
+
+**Three arms. The guessing arms are shown, not asserted.**
+
+| arm | version | tools | `run_js` used | total | above 50 | max |
+|---|---|---|---|---|---|---|
+| **no `run_js` at all** | `9aae53e6` | 8 | — (absent) | **4885.49** ❌ | **56** ❌ | sensor-084 ✅ |
+| **`run_js` present, forbidden by prompt** | `026b4729` | 9 | no | **4918.44** ❌ | **58** ❌ | sensor-084 ✅ |
+| **`run_js` present** | `026b4729` | 9 | **yes, once** | **6529.63** ✅ | **69** ✅ | sensor-084 ✅ |
+| ground truth | | | | 6529.63 | 69 | sensor-084 |
+
+The first arm is the structural one and it was run **before this feature was
+deployed**, against the previous version, where `run_js` did not exist to be
+declined. The script prints the tool registry it found, so which arm happened is
+in the output rather than in the invocation:
+
+```
+tools   8 total = 7 file + 1 other (echo)
+        run_js present: false
+...
++ 64904ms  tool_call    read_file {"path":"/data/readings.csv"}
++ 66844ms  done         {"text":"total=4885.49 above50=56 max=sensor-084",...}
+
+FAIL  the total is right to two decimal places  said 4885.49, truth 6529.63, off by -1644.14
+FAIL  the count above 50 is right  said 56, truth 69
+ok    the largest reading is identified  said sensor-084, truth sensor-084
+VERDICT  run_js available: false  |  run_js used: false  |  all three answers correct: false
+```
+
+The second arm has the tool and is told not to use it, on the shipped version —
+weaker evidence, and it is here because it can run on the *same* deployment as
+the code arm:
+
+```
++ 21464ms  tool_call    read_file {"path":"/data/readings.csv"}
++ 23248ms  done         {"text":"total=4918.44\nabove50=58\nmax=sensor-084",...}
+
+FAIL  the total is right to two decimal places  said 4918.44, truth 6529.63, off by -1611.19
+FAIL  the count above 50 is right  said 58, truth 69
+VERDICT  run_js available: true  |  run_js used: false  |  all three answers correct: false
+```
+
+**The two guessing arms are wrong in the same direction, by similar amounts, and
+they disagree with each other** — 4885.49 and 4918.44, both ~25 % under the true
+6529.63, 33 apart. That is what makes it guessing rather than a systematic
+mistake anyone could correct. Both got the maximum right, which is the one of the
+three questions answerable by scanning.
+
+The code arm, on the shipped version:
+
+```
+tools   9 total = 7 file + 2 other (run_js, echo)
+        run_js present: true
+
++ 26911ms  tool_call    read_file {"path":"/data/readings.csv"}
++ 46132ms  tool_call    run_js    {"code":"export default function(input) {...","input":"..."}
++ 46140ms  tool_result  run_js    {"ok":true,"result":"total=6529.63 above50=69 max=sensor-084",
+                                   "logs":[],"error":null,"failedAt":null,"elapsedMs":7,
+                                   "callsInThisIsolate":1,"envKeys":[]}
++ 47929ms  done         {"text":"total=6529.63 above50=69 max=sensor-084",...}
+
+ok    the total is right to two decimal places  said 6529.63, truth 6529.63, off by 0.00
+ok    the count above 50 is right  said 69, truth 69
+ok    the largest reading is identified  said sensor-084, truth sensor-084
+ok    every isolate reported callsInThisIsolate = 1  [1]
+ok    every isolate reported an empty env  [[]]
+ok    every tool call the socket showed is also in SQLite  socket 3, stored 3
+VERDICT  run_js available: true  |  run_js used: true  |  all three answers correct: true
+```
+
+The code the model wrote, verbatim from the `tool_call` arguments the Durable
+Object executed:
+
+```js
+export default function(input) {
+  const lines = input.trim().split('\n');
+  let sum = 0;
+  let above50 = 0;
+  let maxVal = -Infinity;
+  let maxSensor = null;
+
+  for (const line of lines) {
+    const [sensor, valStr] = line.split(',');
+    const val = parseFloat(valStr);
+    sum += val;
+    if (val > 50) above50++;
+    if (val > maxVal) {
+      maxVal = val;
+      maxSensor = sensor.trim();
+    }
+  }
+
+  return `total=${sum.toFixed(2)} above50=${above50} max=${maxSensor}`;
+}
+```
+
+with `input` of 2035 characters — the file content, read by `read_file` and
+handed across as data. It was written unprompted: nothing in the system prompt
+mentions `run_js`, and the model reached for it from the tool description alone.
+
+**The one FAILing check in the code arm is the check working.** glm-4.7 prefixed
+the CSV with a single space (2035 stored bytes against 2034 generated), so
+`the model transcribed the table byte-for-byte` failed — and the ground truth was
+taken from the stored content anyway, which is why all three answers still
+matched. A checker that trusted the generator would have compared the model's
+correct answer against numbers for a file that was never written. The
+`forbidden`-arm thread transcribed byte-for-byte (2034), so the two arms' parsed
+data was provably identical: `total=6529.63 above50=69 max=sensor-084` from both
+stored files.
+
+### MEASURED: a real model reads a sandbox error and fixes its own code
+
+The probes above show the error message is *well formed*. They do not show that a
+model can act on it, and "return them to the model in a form it can act on" is
+the feature's own wording. So one more turn, on the `feat014-code` thread,
+**with the failure induced on purpose** — the model was handed a broken snippet
+verbatim and told to run it first:
+
+```
++15120ms  tool_call  run_js  {"code":"export default function (input) {
+                                 const rows = input.trim().split('\n').length;
+                                 return rows.reduce((a, b) => a + b, 0);
+                               }", "input":"…2035 chars…"}
++15131ms  tool_result run_js {"ok":false,"resultType":"undefined","logs":[],
+                              "error":{"name":"TypeError",
+                                "message":"rows.reduce is not a function",
+                                "stack":"TypeError: rows.reduce is not a function\n
+                                         at default (user.js:3:15)\n
+                                         at Object.fetch (main.js:67:22)"},
+                              "failedAt":"run","elapsedMs":8,
+                              "callsInThisIsolate":1,"envKeys":[]}
+
++32475ms  tool_call  run_js  {"code":"export default function (input) {
+                                 const lines = input.trim().split('\n');
+                                 let sum = 0;
+                                 for (const line of lines) {
+                                   const val = parseFloat(line.split(',')[1]);
+                                   sum += val;
+                                 }
+                                 const mean = sum / lines.length;
+                                 return mean.toFixed(4);
+                               }", "input":"…2035 chars…"}
++32484ms  tool_result run_js {"ok":true,"result":"54.4136","resultType":"string",
+                              "elapsedMs":8,"callsInThisIsolate":1,"envKeys":[]}
++34027ms  done              {"text":"mean=54.4136", …}
+```
+
+`6529.63 / 120 = 54.413583…`, so `54.4136` is right. The model went from a
+`TypeError` naming line 3 of *its own module* to working code in one step,
+without being told what was wrong. **The failure was induced, not natural** —
+that is the honest framing, and what it establishes is the shape of the loop,
+not a recovery rate. feat-018's suite is specified to include "a task that
+requires recovering from its own error", and that is where a rate comes from.
+
+Incidentally recorded: the two `run_js` calls arrived in **two separate assistant
+messages**, one per turn of the loop, not as one batch. So the sequential
+execution decision above was not exercised by this run — nothing in this
+repository has yet seen a model emit two `run_js` calls in one message.
+
+### Unit tests — 22, and what they deliberately do not claim
+
+```
+$ bun test test/code-mode.test.ts
+ 22 pass  0 fail  69 expect() calls
+```
+
+They cover the Durable-Object half: how a run request is assembled (two modules,
+`name: null`, `env: {}`, `globalOutbound: null`, input in the body and not in the
+source), how a reply is normalised (a malformed reply must never read as
+success), and what text the model ends up reading. **No test in that file claims
+anything about isolate behaviour**, because there is no isolate under `bun test`
+and a fake that "proved" `console.log` works would be proving something about the
+fake. That half is the deployed probe run above.
+
+Three tests do assert things about `RUNNER_MODULE` structurally — that the
+console shim precedes the dynamic import, that all five levels are captured, and
+that the three serialization branches exist — which is as much as a string can be
+asked without executing it.
+
+Whole suite: `bun run typecheck` clean, `bun test` **253 pass / 0 fail / 1 099
+expect()** across 11 files, up from 230 / 0 / 1 012 across 10.
+
+### Token spend for this feature
+
+| run | in | out | cacheRead | total |
+|---|---|---|---|---|
+| arm: no `run_js` (2 turns) | 5 618 | 1 103 | 11 264 | 17 985 |
+| arm: forbidden (2 turns) | 2 598 | 1 105 | 15 616 | 19 319 |
+| arm: code (2 turns) | 7 222 | 2 313 | 17 920 | 27 455 |
+| error-recovery turn (1 turn) | 2 705 | 2 249 | 22 144 | 27 098 |
+
+Summed from stored `done` events, not estimated. The 21 sandbox probes and both
+tool-count reads cost **zero model tokens** — that is what
+`POST /thread/:id/run` and `GET /thread/:id/tools` are for. No dollar figure: the
+z.ai coding plan publishes no per-token rates.
+
+**Cloudflare side:** 39 probe executions across two probe runs, plus 1 from the
+code arm and 2 from the error-recovery turn, at one billable Dynamic Worker each
+— 42 in total. The cost analysis earlier in this file puts the free allowance at
+1 000 unique Dynamic Workers per month, so this feature consumed roughly 4 % of
+it.
+
+### What feat-014 does NOT establish
+
+- **No execution limits.** There is no wall-clock timeout, no output size cap and
+  no cap on captured logs. That is feat-016 and it was deliberately not built
+  here. An infinite loop in model-written code has not been tried; whether it
+  terminates cleanly and leaves the Durable Object standing is feat-016's check,
+  not a claim of this one.
+- **No capability stubs.** The sandbox cannot reach the filesystem or the
+  network at all. `envKeys: []` and the blocked `fetch` are the *absence* of
+  capability, not a mediated one — feat-015 builds the mediation, and only then
+  does "a credential is unreachable from sandbox code" become a claim about
+  something that is reachable at all. feat-020 attacks it.
+- **One model, one task, three runs.** glm-4.7, one arithmetic task, one run per
+  arm. This is a smoke test that discriminates, not a pass rate. feat-018's suite
+  and feat-019's sweep are where a rate comes from. In particular, "the model
+  reaches for `run_js` unprompted" is one observation.
+- **`elapsedMs` is not a benchmark.** 4–9 ms warm, 63 and 678 ms on the two cold
+  starts. feat-019 owns isolate cold start.
+- **Nested unserializable values still vanish quietly.** Measured above, bounded,
+  not fixed.

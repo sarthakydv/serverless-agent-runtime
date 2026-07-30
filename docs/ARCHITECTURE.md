@@ -233,7 +233,7 @@ nothing in the suite needs it, cut it.
 | `glob` | our own matcher — no library | feat-013 |
 | `grep` | our own — walks the file table, not a filesystem | feat-013 |
 | `delete_path` | a non-empty directory needs `recursive: true` | feat-013 |
-| `run_js` | code mode; see below | feat-014 |
+| `run_js` | code mode; see below | feat-014 ✅ |
 
 `grep` and `glob` are custom because there is no filesystem to shell out to.
 Know your matching semantics well enough to defend them: which glob syntax is
@@ -255,16 +255,40 @@ supported, whether grep is line- or file-oriented, what the result cap is.
    A test reads every schema and asserts it.
 
 The count is not maintained here. `GET /thread/:id/tools` reports the array the
-Durable Object would hand the model — 7 file tools plus `echo`, feat-005's
-diagnostic — and `docs/DECISIONS.md` records that route's output.
+Durable Object would hand the model — 7 file tools, plus `run_js` (feat-014) and
+`echo` (feat-005's diagnostic) — and `docs/DECISIONS.md` records that route's
+output. `run_js` declares `executionMode: "sequential"` too; `echo` declares
+nothing, which is harmless and is stated rather than rounded off.
 
 ## Code mode
 
-`run_js` takes model-generated TypeScript and runs it in a **fresh V8 isolate
-per call**, created through a Worker Loader binding. The isolate boots in
+`run_js` takes model-written source and runs it in a **fresh V8 isolate per
+call**, created through a Worker Loader binding. The isolate boots in
 milliseconds, runs, returns, and is discarded.
 
-The model writes against an injected context, not against secrets:
+**It is JavaScript, not TypeScript, and that is measured rather than assumed.**
+The Worker Loader's module types are `js`, `cjs`, `text`, `data`, `json`, `py`
+and `wasm` — there is no `ts` — and a deployed probe of
+`export default (input: string): number => input.length;` returns
+`SyntaxError: Unexpected token ':'` at load. So the tool's description tells the
+model plainly that type annotations are refused. The feature is still named
+`run_js`; the plan's "model-generated TypeScript" wording was aspirational and
+`docs/DECISIONS.md` records the correction.
+
+The model's source is loaded as **its own module**, imported by a fixed harness
+module. That is what keeps a stack trace pointing at the model's own line
+(`at default (user.js:3:15)`, measured) and what stops a syntax error in the
+model's code from taking the reporting harness down with it.
+
+What crosses the boundary back: the return value (JSON), everything the code
+logged, and the error with its stack if it threw. A run that fails **returns**
+rather than throwing, because a thrown tool error discards the `details` — and
+the logs printed before a crash are the most actionable thing the sandbox
+produces.
+
+In feat-014 the sandbox has **no filesystem and no network**: `env` is `{}` and
+`globalOutbound` is `null`, so the model moves data itself — `read_file`, then
+`input`, then the return value. feat-015 replaces that with capability stubs:
 
 ```ts
 export default async function (ctx) {

@@ -113,6 +113,36 @@ export default {
           return json({ thread: route.threadId, registry: await stub.tools() });
         }
 
+        // feat-014's sandbox, driven directly instead of by the model. POST
+        // {"code": "...", "input": "..."}. Everything a failed run reports is
+        // in the body, because the point of the route is to be able to see what
+        // the model would have been told.
+        if (route.action === "run") {
+          if (request.method !== "POST") {
+            return json({ error: "this route requires POST" }, 405);
+          }
+          let body: unknown;
+          try {
+            body = await request.json();
+          } catch {
+            return json({ error: "body must be JSON" }, 400);
+          }
+          const { code, input } = (body ?? {}) as {
+            code?: unknown;
+            input?: unknown;
+          };
+          if (typeof code !== "string" || code.length === 0) {
+            return json({ error: "`code` must be a non-empty string" }, 400);
+          }
+          if (input !== undefined && typeof input !== "string") {
+            return json({ error: "`input` must be a string when present" }, 400);
+          }
+          return json({
+            thread: route.threadId,
+            run: await stub.runJs(code, input),
+          });
+        }
+
         const count =
           route.action === "bump" ? await stub.bump() : await stub.count();
         return json({
@@ -131,6 +161,7 @@ export default {
               "/thread/:id/(bump|count|spike|history)",
               "/thread/:id/r2",
               "/thread/:id/(fs|files|tools)",
+              "POST /thread/:id/run",
               "/thread/:id/events?since=<seq>",
               "WebSocket /thread/:id/ws",
             ],

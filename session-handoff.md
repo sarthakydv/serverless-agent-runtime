@@ -5,7 +5,7 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0, M1 and M2 are all complete. M3 is next.**
+- **Current status:** **M0, M1 and M2 are complete; M3 has started.**
   The agent loop runs inside the DO (feat-005), the conversation persists in its
   SQLite and survives a restart (feat-006), tokens stream over a WebSocket into
   a bare HTML client against the deployed Worker (feat-007), and the stream
@@ -16,14 +16,18 @@
   byte-identical, deployed. **feat-011 and feat-012 are done** — a hand-written
   glob and a hand-written grep over the file table, both with the supported
   *and* the deliberately-unsupported syntax written down in
-  `docs/DECISIONS.md`. **feat-013 closed this session**: seven file tools over
-  that filesystem, exposed to the model, driven end to end on the deployed
-  Worker — which is also the first time the filesystem, the glob or the grep
-  has run on workerd at all. **Next is feat-014 (`run_js` through the Worker
-  Loader)**, the start of M3.
+  `docs/DECISIONS.md`. feat-013 built seven file tools over
+  that filesystem and drove them end to end on the deployed Worker. **feat-014
+  closed this session and code mode is real**: model-written JavaScript runs in
+  a fresh V8 isolate per call through the Worker Loader, `console.log` and
+  runtime errors come back as data the model acts on, and the agent solved an
+  arithmetic-over-a-file task by writing code where the same model, without the
+  tool, guessed and was 25 % wrong. **Next is feat-015 (capability stubs) or
+  feat-016 (execution limits)** — independent of each other, both needed by
+  feat-017.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
-  version `9aae53e6-210c-4659-b01a-2e41d880b895`. Every route except `/health`
+  version `026b4729-8679-42f9-992e-64953dbf263f`. Every route except `/health`
   needs `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on
   the `/ws` upgrade only, the same secret as an offered subprotocol
   `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
@@ -56,6 +60,93 @@
 | feat-011 Custom glob | **done** | hand-written matcher, both halves of the syntax documented; 50 tests, `**` across boundaries + a non-match |
 | feat-012 Custom grep | **done** | hand-written NFA engine, no backtracking; 54 tests, a match **inside** an R2-spilled file at byte 1 048 640 |
 | feat-013 File tool surface | **done** | 8 tools = 7 file + `echo`, counted by the deployed Worker; acceptance 10/10 × 4 runs |
+| feat-014 `run_js` through the Worker Loader | **done** | 9 tools now; code arm `6529.63/69/sensor-084` exact, guessing arms `4885.49/56` and `4918.44/58` |
+
+## feat-014 — code mode, and the arm that makes it mean something
+
+`run_js` takes model-written source and runs it in a **fresh V8 isolate per
+call** through the Worker Loader. `src/code-mode.ts` holds the isolate harness
+and the Durable-Object side; `src/tools/run-js.ts` holds the tool.
+`POST /thread/:id/run` drives the same `runCode` with no model in the loop.
+
+**Everything was measured deployed.** Version
+`026b4729-8679-42f9-992e-64953dbf263f`. Full write-up in `docs/DECISIONS.md`.
+
+### The tool count, re-read out of the route
+
+```
+before  version 9aae53e6…   total 8 = 7 file + 1 other (echo)
+after   version 026b4729…   total 9 = 7 file + 2 other (run_js, echo)
+```
+
+It reads **9**. Nothing states that number in code or prose — `GET
+/thread/:id/tools` describes the array the DO actually hands the model.
+
+### The acceptance check, and why it has three arms
+
+One task: write a fixed 120-row CSV of two-decimal readings, then report the sum
+to 2dp, how many rows exceed 50, and the id of the largest. Ground truth is
+recomputed from the content in the `write_file` arguments the DO executed, not
+from the generator — which earned its keep when glm-4.7 prefixed the file with a
+space (2035 bytes vs 2034) and the checker adapted instead of comparing a correct
+answer against a file that was never written.
+
+| arm | version | tools | `run_js` used | total | above 50 | max |
+|---|---|---|---|---|---|---|
+| no `run_js` at all | `9aae53e6` | 8 | — absent | **4885.49** ❌ | **56** ❌ | ✅ |
+| present, forbidden by prompt | `026b4729` | 9 | no | **4918.44** ❌ | **58** ❌ | ✅ |
+| present | `026b4729` | 9 | **yes, once** | **6529.63** ✅ | **69** ✅ | ✅ |
+| truth | | | | 6529.63 | 69 | sensor-084 |
+
+**The guessing arm was run before this feature was deployed**, against the
+previous version, where the tool did not exist to be declined. The two guesses
+are ~25 % under the truth, in the same direction, and **disagree with each
+other** — which is what makes it guessing rather than a systematic error. Both
+got the maximum right; that is the one question answerable by scanning.
+
+The model reached for `run_js` **unprompted**. `SYSTEM_PROMPT` was deliberately
+left untouched and says nothing about it — adding "use run_js for arithmetic"
+would have made the check partly a test of the prompt.
+
+### What 21 zero-token deployed probes established
+
+`bun scripts/sandbox-probe.ts <host>`. There is no Worker Loader under
+`bun test`, so this is the only place the isolate half can be checked, and a
+fake would only prove things about the fake.
+
+- `console.log`/`warn`/`error` cross the boundary, including a call at the
+  model's module scope.
+- A stack trace names **the model's own line**: `at default (user.js:3:15)`.
+  That is the payoff for loading the model's source as its own module.
+- A syntax error is `failedAt: "load"` with `callsInThisIsolate: 0`; a thrown
+  error is `failedAt: "run"` with the logs printed before it still attached.
+- `envKeys: []` and `callsInThisIsolate: 1` on all 21 probes and on every
+  acceptance execution.
+- Outbound `fetch` is refused by workerd itself — *"This worker is not permitted
+  to access the internet via global functions like fetch()"* — because
+  `globalOutbound: null`.
+
+### Two corrections this feature had to make
+
+1. **It runs JavaScript, not TypeScript.** The Worker Loader's module types are
+   `js`/`cjs`/`text`/`data`/`json`/`py`/`wasm`; there is no `ts`. A type
+   annotation is a load-time `SyntaxError: Unexpected token ':'`, measured. No
+   type-stripping step was added — the docs moved instead.
+2. **A returned `Map` was a silent wrong answer.** On the first deployed build,
+   `new Map([['a',1]])` came back as `ok: true, result: {}`, because
+   `JSON.stringify` does not throw on a Map. Found by probing, not by review.
+   Fixed with three branches (throws / returns `undefined` / serializes to
+   `"{}"` with a non-`Object` prototype). **Residual limit, recorded not fixed:**
+   a `Map` nested inside a returned object still vanishes quietly.
+
+### Two decisions worth not re-litigating
+
+- **A sandbox error returns, it does not throw.** pi's contract says throw; a
+  throw discards `details`, and `details` is where the captured logs live. Tool
+  misuse (empty `code`) still throws. Failures are prefixed `SANDBOX ERROR:`.
+- **`executionMode: "sequential"`.** Not required in feat-014 — the sandbox
+  shares nothing — and taken anyway, because feat-015's `ctx.fs` makes it a
+  correctness requirement and a flag that has to flip later gets forgotten.
 
 ## feat-013 — the tool surface, and the two things it measured
 
@@ -1025,41 +1116,60 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 6. Nothing outstanding from feat-008 except the **demo recording**, which is
    human-only work and belongs to feat-021. Do not re-run the acceptance to
    "confirm" it; re-run it only if you change the resume path. Same for
-   feat-010: `bun scripts/fs-check.ts <origin> <thread>` is there for when you
-   change `src/fs/`, not as a ritual.
+   feat-010 (`bun scripts/fs-check.ts`), feat-013 (`bun scripts/tool-check.ts`)
+   and feat-014 (`bun scripts/code-check.ts`, `bun scripts/sandbox-probe.ts`) —
+   they are there for when you change the code under them, not as a ritual, and
+   the acceptance runs spend model tokens.
 
 ## Recommended Next Step
 
-**feat-013 (file tool surface)** — every dependency is done. Expose `read_file`,
-`write_file`, `edit_file`, `list_dir`, `glob`, `grep`, `delete_path` to the model
-with schemas and descriptions, and **count them honestly** in
-`docs/DECISIONS.md`. Acceptance: the agent completes *"create three files, then
-find which one mentions X"* end to end.
+**feat-015 (capability stubs and tenant binding)** or **feat-016 (execution
+limits)**. Both depend only on feat-014, neither depends on the other, and
+feat-017 needs both. If you want the smaller one first, take feat-016 — the gap
+it closes is real and currently open.
 
-Three things the filesystem chain hands it, which it should not undo:
+### If you take feat-016 (execution limits)
 
-- **Surface `GrepResult.complete` to the model.** A tool that returns only
-  `matches` discards the property feat-012 was built around. The same argument
-  applies to `skipped` — a model that is told *"/data/x.bin was not searched
-  because it is binary"* can act on it; one that gets an empty list cannot.
-- **Caps are ceilings, not defaults.** `limit`, `maxFileBytes` and
-  `maxTotalBytes` may be lowered by the caller and never raised. If the tool
-  schema exposes them to the model, that property is what keeps
-  `maxTotalBytes: 1e12` from being a request anyone grants.
-- **This is the first time a model sees either matcher.** If it reaches for
-  lookahead, `!(…)`, or expects `*.ts` to recurse, that is a real finding and an
-  argument for **changing the contract on purpose** — edit the table, the test
-  and the implementation together — not for quietly adding syntax.
+There is **no wall-clock timeout, no output size cap and no cap on captured
+logs** on `run_js` today. That was deliberate — feat-014 built code mode and
+nothing else — and it means **an infinite loop in model-written code has never
+been tried**. `WorkerStubEntrypointOptions.limits` (`cpuMs`, `subRequests`) and
+`WorkerLoaderWorkerCode.limits` exist in `@cloudflare/workers-types`; whether
+they behave as documented is a measurement, not a reading.
 
-**Two traps still carried forward:**
+Use `POST /thread/:id/run` for it. It drives the sandbox with no model in the
+loop, so an infinite loop can be measured before it is ever put in front of one,
+and it costs no model tokens. `scripts/sandbox-probe.ts` is the pattern.
 
-- **Verify deployed, not locally.** Local `wrangler dev` coalesces the provider
-  stream (feat-007: 5 deltas / 3 moments locally vs 85 / 83 deployed), and its
-  SQLite limits are not guaranteed to match production. feat-009 is the latest
-  instance of the rule. Neither feat-011 nor feat-012 has ever run on workerd —
-  both are pure TypeScript over strings and bytes, but "passes under Bun" is not
-  "ran on workerd", and feat-013 is where that finally gets tested.
+### If you take feat-015 (capability stubs)
+
+Three things feat-014 hands it, which it should not undo:
+
+- **`envKeys` rides on every `run_js` result.** It is `[]` today and that is
+  what re-establishes "no credentials in the sandbox" on every call rather than
+  once. Keep it there after `ctx` exists — a capability stub is something in
+  scope, so the field stops being trivially empty and starts being the check.
+- **The sandbox currently reaches nothing.** `env: {}` and
+  `globalOutbound: null`, and workerd's own refusal is quoted in
+  `docs/DECISIONS.md`. That is the *absence* of capability. feat-015 builds the
+  mediation, and only then does "a credential is unreachable" become a claim
+  about something reachable at all. feat-020 attacks it.
+- **`run_js` already declares `executionMode: "sequential"`.** In feat-014 that
+  was a choice with a cost; `ctx.fs` makes it a correctness requirement against
+  the same `FileStore` the file tools race over. Do not relax it, and set it on
+  any capability stub that writes.
+
+**Three traps carried forward:**
+
+- **Verify deployed, not locally.** Local `wrangler dev` coalesced the provider
+  stream into 15 483 B blocks where the deployed Worker read 201 B. Every
+  feat-014 number was taken deployed for this reason, and the `Map` bug would
+  not have been found any other way.
+- **The dangerous failure is the one that does not throw.**
+  `JSON.stringify(new Map(...))` returns `"{}"`, so a returned `Map` reached the
+  model as `ok: true, result: {}` and looked like a successful answer. Probe the
+  real thing before trusting a `try/catch` that reads correctly.
 - **Deploys are not atomic.** ~45 s window where the old version still serves a
-  share of traffic. feat-009 hit it again — the route was confirmed live only
-  after a 60 s wait. Cheap check: hit the new route and expect the new shape;
-  if it 404s or returns the old shape, wait.
+  share of traffic. feat-014 confirmed the new tool count by polling
+  `GET /thread/:id/tools` until it read 9 six times running before measuring
+  anything.

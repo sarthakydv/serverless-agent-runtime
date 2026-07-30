@@ -2,11 +2,13 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-31 (session 11)
-**Active Feature:** none — feat-013 closed. **M0, M1 and M2 are all done.**
-**Next Feature:** feat-014 (`run_js` through the Worker Loader) — its
-dependencies feat-003 and feat-013 are both done. M3 starts there, and it is
-where the isolate stops being a spike and starts being code mode.
+**Last Updated:** 2026-07-31 (session 12)
+**Active Feature:** none — feat-014 closed. **M0, M1, M2 are done and M3 has
+started.** Code mode is real: model-written JavaScript runs in a fresh V8
+isolate per call and the model uses it unprompted to compute rather than guess.
+**Next Feature:** feat-015 (capability stubs and tenant binding) or feat-016
+(execution limits) — both depend only on feat-014 and neither depends on the
+other.
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -230,45 +232,78 @@ where the isolate stops being a spike and starts being code mode.
       else sits inside the included tiers. The larger cost risk is z.ai token
       spend on feat-019, which is unmeasured.
 
+- [x] **feat-014** — `run_js` through the Worker Loader. **Code mode is real.**
+      Model-written JavaScript runs in a fresh V8 isolate per call
+      (`src/code-mode.ts`, `src/tools/run-js.ts`), `console.log` and runtime
+      errors cross the boundary as data, and the tool count read out of
+      `GET /thread/:id/tools` went **8 → 9**. Acceptance ran three arms on one
+      arithmetic-over-a-file task: with no `run_js` on the previous deployed
+      version the model answered `total=4885.49 above50=56` (truth 6529.63 / 69);
+      with `run_js` present but forbidden, `4918.44 / 58`; with `run_js`, it
+      wrote code and answered `6529.63 / 69 / sensor-084` exactly. **The guessing
+      arm is shown, not asserted**, and the two guesses disagree with each other.
+      Probing the deployed sandbox found a returned `Map` coming back as
+      `ok: true, result: {}` — fixed. It runs **JavaScript, not TypeScript**; the
+      Worker Loader has no `ts` module type, measured, and the docs were
+      corrected rather than a compiler added.
+
 ### What's In Progress
 
-- Nothing. feat-013 closed; no feature is `in-progress`.
+- Nothing. feat-014 closed; no feature is `in-progress`.
 
 ### What's Next
 
-1. **feat-014 (`run_js` through the Worker Loader)** — M3. feat-003 proved the
-   binding works deployed with `envKeys: []`; feat-013 proved the model can
-   drive the filesystem through tools. feat-014 is where model-written
-   TypeScript runs in a fresh isolate per call and gets a result back.
-2. **Carry forward from feat-013, and do not re-learn it:** a model emits a
-   whole plan as **one batch of tool calls**, and pi's loop runs a batch
-   concurrently unless a tool declares `executionMode: "sequential"`. Every
-   file tool declares it. Anything feat-014 adds that touches the filesystem —
-   `run_js` itself, or any capability stub that writes — must declare it too,
-   or it will interleave with the file tools in the same batch.
-3. **The tool descriptions are a first draft and have never been iterated.**
-   glm-4.7 drove all seven without a single tool error across six deployed
-   turns, and wrote `camelCase` parameters correctly. That is a smoke test on
-   one model, not evidence the contract is right. If feat-018's suite shows a
-   model reaching for glob syntax this refuses, or writing `case_insensitive`,
-   that is an argument for changing the contract **on purpose** — recorded in
-   `docs/DECISIONS.md`, not patched quietly.
-4. **`done.text` is the last assistant message, not the turn.** A tool-using
+1. **feat-015 (capability stubs and tenant binding)** or **feat-016 (execution
+   limits)**. Both depend only on feat-014, neither depends on the other, and
+   feat-017 needs both. feat-016 is the smaller and closes a real gap — there
+   is currently **no timeout, no output cap and no log cap** on `run_js`, and
+   an infinite loop in model-written code has never been tried.
+2. **What feat-014 hands feat-015, and what it must not undo.** The sandbox
+   today has `env: {}` and `globalOutbound: null`, measured deployed: workerd
+   itself refuses an outbound `fetch` with *"This worker is not permitted to
+   access the internet via global functions like fetch(). It must use
+   capabilities (such as bindings in 'env') to talk to the outside world."*
+   That is the **absence** of capability, not a mediated one. Introducing
+   `ctx.fs`/`ctx.http`/`ctx.log` means handing the isolate something, and the
+   claim in `docs/RESUME-CLAIMS.md` turns on what that something is. `envKeys`
+   is already carried on every `run_js` result — feat-015 should keep it there,
+   because it is what re-establishes the claim per call rather than once.
+3. **`run_js` declares `executionMode: "sequential"` and feat-015 makes that
+   mandatory.** In feat-014 it was a choice with a cost (concurrent isolates
+   are safe when the sandbox has no filesystem); the moment `ctx.fs` exists it
+   is a correctness requirement against the same `FileStore` the file tools
+   race over. Do not relax it. Note the honest edge: `echo` declares no mode at
+   all, which is harmless and is asserted as such in `test/tools.test.ts`.
+4. **It runs JavaScript, not TypeScript, and the docs now say so.** The Worker
+   Loader has no `ts` module type; `export default (x: string): number => …`
+   is a load-time `SyntaxError: Unexpected token ':'`, measured deployed. No
+   type-stripping step was added and none should be.
+5. **A serialization failure that does not throw is the dangerous kind.** A
+   returned `Map` came back as `ok: true, result: {}` on the first deployed
+   build — found by probing, not by review. Fixed at the top level only; a
+   `Map` **nested** inside a returned object still vanishes quietly, measured
+   and recorded. If feat-018 shows a model doing that, change the contract on
+   purpose.
+6. **`POST /thread/:id/run` exists so evidence is cheap.** It drives the
+   sandbox with no model in the loop: 21 probes cost zero model tokens. Use it
+   for feat-016's timeout work — an infinite loop should be measured there
+   before it is ever put in front of a model.
+7. **The tool descriptions are a first draft and have never been iterated.**
+   Unchanged from feat-013, and now includes `run_js`'s. glm-4.7 used it
+   correctly on first contact, which is one observation, not evidence the
+   contract is right.
+8. **`done.text` is the last assistant message, not the turn.** A tool-using
    turn has ≥2 assistant messages and `done.text` carries only the last one's
    text, so a client accumulating deltas across the turn matches it **only when
-   no earlier assistant message emitted text** — 355 chars against 323 in
-   feat-013's exercise, the difference being exactly the preamble before the
-   tool calls. feat-007's turn had a tool call too and *was* byte-identical at
-   815 chars, because its first assistant message was tool-call-only; that
-   result stands as recorded. The trigger is a preamble, not a tool call.
-   **feat-021's demo recording needs to know this.**
-5. **Verify deployed, not locally.** Unchanged and still the one process trap.
-   feat-013 discharged the standing caveat on feat-011 and feat-012 — glob and
-   grep have now run on workerd — and it found the batching race only because
-   it ran there.
-6. **The demo recording is outstanding and is not an agent's job.** feat-021
-   owns it. `public/client.html` is ready for it (cursor + rendered text persist
-   in `localStorage` per thread; the secret is deliberately not persisted).
+   no earlier assistant message emitted text**. feat-007's turn was
+   byte-identical at 815 chars because its first assistant message was
+   tool-call-only; feat-013's differed by exactly its preamble. The trigger is
+   a preamble, not a tool call. **feat-021's demo recording needs to know
+   this.**
+9. **Verify deployed, not locally.** Unchanged and still the one process trap.
+   Every feat-014 number was taken deployed for this reason.
+10. **The demo recording is outstanding and is not an agent's job.** feat-021
+    owns it. `public/client.html` is ready for it.
 
 ## Blockers / Risks
 
@@ -322,6 +357,31 @@ where the isolate stops being a spike and starts being code mode.
 
 ## Decisions Made
 
+- **`run_js` runs JavaScript, not TypeScript, and the docs moved rather than the
+  code.** The Worker Loader has no `ts` module type; a type annotation is a
+  load-time `SyntaxError`, measured deployed. Writing a type-stripping step into
+  the sandbox path to make a planning document's wording true would have been
+  the wrong trade.
+- **A sandbox error is a returned result, not a thrown tool failure.** pi's
+  contract says throw; `run_js` deliberately does not, for errors inside the
+  model's own code, because a throw discards `details` — and `details` is where
+  the captured `console.log` output lives. Tool *misuse* (empty `code`) still
+  throws. Failed results are prefixed `SANDBOX ERROR:`, the same device as
+  feat-013's `INCOMPLETE RESULT:`.
+- **The model's source is its own module, never spliced into the harness.** That
+  is what makes a stack trace point at the model's line (`at default
+  (user.js:3:15)`, measured) and what stops a syntax error from taking the
+  reporting harness down with it.
+- **`run_js` declares `executionMode: "sequential"` even though feat-014 does
+  not require it.** feat-015 does, and a flag that must flip from unsafe to safe
+  later gets forgotten. Cost stated: independent `run_js` calls in one batch will
+  not overlap.
+- **The system prompt says nothing about `run_js`.** Telling the model to
+  compute rather than guess would have made the acceptance check partly a test
+  of the prompt. It reached for the tool from its description alone.
+- **Evidence should be cheap enough to re-take.** `POST /thread/:id/run` drives
+  the sandbox with no model in the loop, so 21 deployed behaviour probes cost
+  zero model tokens. Same reasoning as `GET /thread/:id/tools`.
 - **Live deploy is the target, local dev is the default.** Development still
   runs against `wrangler dev`, but the "local dev is the only place code mode
   runs" caveat is **gone** — the Worker Loader works deployed.
@@ -353,6 +413,29 @@ where the isolate stops being a spike and starts being code mode.
 - **No substitute for the Worker Loader.** `eval()` / `new Function()` were not
   used to route around the gate. They would have made the deploy succeed while
   making the architecture claim false, which AGENTS.md rules out explicitly.
+
+## Files Modified — session 12 (feat-014)
+
+- `src/code-mode.ts` — **new.** The isolate harness (`RUNNER_MODULE`, a fixed
+  string in this repository so what runs around model code is auditable) and
+  `runCode`, the Durable-Object side. Two modules, `env: {}`,
+  `globalOutbound: null`, `name: null`. Never throws.
+- `src/tools/run-js.ts` — **new.** The tool. `SANDBOX_ERROR_PREFIX`,
+  `NO_OUTPUT_NOTE`, `executionMode: "sequential"`, and the two decisions that
+  only matter because a model is the caller, written down where they are made.
+- `src/tools/index.ts` — `createThreadTools` takes the loader; `run_js` joins
+  `echo` in `other`. The count is still not stated anywhere.
+- `src/agent-thread.ts` — `runJs()`, and `buildTools()` passes `this.env.LOADER`.
+- `src/routes.ts`, `src/index.ts` — `POST /thread/:id/run`.
+- `test/code-mode.test.ts` — **new**, 22 tests, all of the Durable-Object half
+  and none of the isolate half; the file says why.
+- `test/tools.test.ts` — registry now 9 / 7 file / `["run_js","echo"]`, plus the
+  execution-mode test that names `echo` as the one tool declaring nothing.
+- `scripts/sandbox-probe.ts` — **new.** 21 deployed behaviour probes, zero model
+  tokens.
+- `scripts/code-check.ts` — **new.** The three-arm acceptance check.
+- `docs/DECISIONS.md`, `docs/ARCHITECTURE.md`, `feature_list.json`,
+  `progress.md`, `session-handoff.md`.
 
 ## Files Modified — session 11 (feat-013)
 
@@ -510,6 +593,17 @@ where the isolate stops being a spike and starts being code mode.
       eviction. (c) Evict first, then resume: a 0 ms old instance replayed 812
       events byte-identical to the transcript. Eviction threshold measured at
       **between 9 s and 10 s**, 0/12 at ≤9 s and 6/6 at ≥10 s.
+- [x] feat-014 — **the guessing arm and the code arm, side by side, deployed.**
+      Same 120-row CSV, same three questions, ground truth recomputed from the
+      `write_file` arguments the DO executed. With **no `run_js`** on the
+      previous version: `total=4885.49 above50=56` (truth `6529.63` / `69`).
+      With `run_js` present but forbidden: `4918.44 / 58`. With `run_js`:
+      one `tool_result run_js {"ok":true,"result":"total=6529.63 above50=69
+      max=sensor-084","elapsedMs":7,"callsInThisIsolate":1,"envKeys":[]}` and a
+      final answer matching ground truth exactly. `GET /thread/:id/tools` read
+      **8 before, 9 after**. 21 zero-token deployed probes recorded what
+      `console.log`, a syntax error, a thrown error and an outbound `fetch`
+      actually do.
 - [x] feat-004 — R2 byte-identical round-trip, local + deployed; one digest
       `dc404a61…` agreed four ways (local written/read, deployed written/read,
       independent Bun).
@@ -561,17 +655,26 @@ Reference material: camelAI's write-up on moving off VMs, and
 https://github.com/qaml-ai/camelAI. We are reproducing the architectural idea
 at one-person scale, not the product.
 
-**M0, M1 and M2 are complete** (feat-001 → feat-013). M3 is next and is
-unblocked in both senses now: feat-014 needed feat-003 (the gate, cleared) and
-feat-013 (the tool surface, closed this session).
+**M0, M1 and M2 are complete and M3 has started** (feat-001 → feat-014). What
+is left in M3 is feat-015 (capability stubs) and feat-016 (execution limits);
+they are independent of each other and feat-017 needs both.
 
-**The one thing to carry forward from feat-013 that is not about feat-013:**
+**The one thing to carry forward from feat-013, now discharged for `run_js`:**
 a model emits a whole plan as **one batch of tool calls in one assistant
 message**, and pi's loop executes a batch under `Promise.all` unless some tool
-in it sets `executionMode: "sequential"`. Every file tool sets it. Any new tool
-that touches shared state — `run_js`, or any capability stub that writes — must
-set it too, or it will interleave with the file tools inside the same batch.
-This was measured, not anticipated: the first deployed run raced.
+in it sets `executionMode: "sequential"`. Every file tool sets it, and `run_js`
+now does too — deliberately, since feat-014's sandbox shares nothing, but
+feat-015's `ctx.fs` makes it a correctness requirement. Any capability stub that
+writes must set it as well. `echo` sets nothing, which is harmless and is
+asserted as such rather than rounded off.
+
+**The one thing to carry forward from feat-014:** the dangerous failure is the
+one that does not throw. `JSON.stringify(new Map(...))` returns `"{}"`, so a
+returned `Map` reached the model as `ok: true, result: {}` on the first deployed
+build — a wrong answer indistinguishable from a right one, and invisible to code
+review. It was found by probing the deployed sandbox, which is what
+`POST /thread/:id/run` exists for. Probe before trusting; the probes cost no
+model tokens.
 
 **The one thing to carry forward from feat-008 that is not about feat-008:**
 instance identity is now on every socket frame — `instance.id` (in memory
