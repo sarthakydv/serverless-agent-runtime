@@ -19,7 +19,11 @@ Format:
 - [x] Worker Loader availability, local and deployed (T0.2, T0.3) — **both pass.**
       Local on any plan; deployed requires Workers Paid, which was purchased.
 - [ ] R2 round-trip, and whether the account required a card (T0.4)
-- [ ] DO SQLite row-size ceiling → spillover threshold (T2.1)
+- [x] DO SQLite row-size ceiling → spillover threshold (T2.1) — **measured
+      deployed at 2 199 994 bytes accepted / 2 199 995 rejected
+      (`SQLITE_TOOBIG`); threshold set at 1 MiB (1 048 576 B), ~52% headroom.**
+      The limit is on the **whole row record** (2 200 000 B), of which 2 199 994
+      is the 2-column case — see the correction entry at the end of this file.
 - [ ] Final tool count and the justification for each (T2.5)
 - [ ] Isolate cold start (T4.3)
 - [ ] End-to-end turn latency (T4.3)
@@ -1838,3 +1842,286 @@ for full rollout rather than a correctness risk.
 - **Local R2 is local only.** `.wrangler/state` R2 is not the cloud bucket; the
   two were tested as two separate stores, which is what "both environments"
   required.
+
+## 2026-07-30 — DO SQLite BLOB ceiling: 2 199 994 bytes accepted, 2 199 995 rejected with SQLITE_TOOBIG (feat-009, T2.1)
+
+**The question.** feat-010's filesystem stores file content as an inline BLOB
+below a threshold and routes it to R2 above it. The threshold is only
+defensible if the ceiling above it was measured, not assumed — and the brief is
+explicit that the reference project's 1.5 MB must not be inherited without
+measurement. Local `wrangler dev`'s SQLite limits are not guaranteed to match
+production (this repo already caught local and deployed diverging by two orders
+of magnitude on SSE block size), so the number was taken against the DEPLOYED
+Worker.
+
+**Ran:** a temporary, gated, thread-scoped route
+`GET /thread/:id/ceiling?size=<bytes>` — added, used, then reverted, mirroring
+the SSE-probe precedent of `36cf911`/`1ad3e08`. (The add/revert commits were
+squashed into this feature's single commit, so its source is preserved verbatim
+in `docs/probes/feat-009-ceiling-probe.md` rather than in a hash that no longer
+resolves.)
+Inside the Durable Object it `CREATE`s a one-row scratch table
+`(id INTEGER PRIMARY KEY, blob BLOB)` if needed, allocates exactly `size` bytes
+**in the DO** (not posted in the request body, so a transport limit cannot
+masquerade as a SQLite ceiling), fills them with `i & 0xff`, runs
+`INSERT OR REPLACE … VALUES (1, ?)` binding the `Uint8Array`, and on success
+reads the row back and compares `byteLength`. On any throw it returns the
+verbatim `errorName` / `errorMessage` / `String(err)`. `INSERT OR REPLACE` on a
+fixed id keeps the table at one row across the sweep, so the ceiling is measured
+against a constant-size database, not an accumulating one; a fresh thread keeps
+the `messages`/`events` tables empty too. **Spends no model tokens** — the route
+never reaches the provider. It is gated like every non-`/health` route.
+
+`scripts/ceiling-probe.ts` drives it: a 1024-byte gate probe (confirms the
+route is live and the secret works), a coarse sweep
+`[256K, 512K, 1M, 1.5M, 2M, 4M, 8M, 16M, 32M]` until the first failure, then a
+binary search of the byte gap between the largest success and the smallest
+failure, printing every raw HTTP response. Run against
+`https://serverless-agent-runtime.saarthak-yadav.workers.dev`, deployed version
+`23dcec4a-dbd9-427d-812f-89b680344eaa`, **after** a 60 s wait for the known
+non-atomic deploy propagation (gate probe 200 with the secret, 401 without).
+
+**Got — two independent end-to-end sweeps on two fresh threads agree to the
+byte, plus a 3× direct re-confirm of the boundary:**
+
+```
+thread feat009 — coarse sweep
+  262144 (256 KiB)   -> OK  readBack 262144  match true
+  524288 (512 KiB)   -> OK  readBack 524288  match true
+  1048576 (1 MiB)    -> OK  readBack 1048576 match true
+  1572864 (1.5 MiB)  -> OK  readBack 1572864 match true
+  2097152 (2 MiB)    -> OK  readBack 2097152 match true
+  4194304 (4 MiB)    -> FAIL [Error]
+
+binary search narrows 2 097 152 (OK) .. 4 194 304 (FAIL) to a single byte:
+  ...
+  2 199 992 -> OK
+  2 199 996 -> FAIL
+  2 199 994 -> OK
+  2 199 995 -> FAIL
+
+largest SUCCESS   2 199 994 bytes (2.0981 MiB)
+smallest FAILURE  2 199 995 bytes (= largest success + 1 byte)
+```
+
+The verbatim raw response at the failure size (2 199 995 bytes), copied not
+paraphrased:
+
+```
+HTTP 200
+{
+  "thread": "feat009",
+  "result": {
+    "size": 2199995,
+    "ok": false,
+    "written": 2199995,
+    "errorName": "Error",
+    "errorMessage": "string or blob too big: SQLITE_TOOBIG",
+    "errorString": "Error: string or blob too big: SQLITE_TOOBIG"
+  }
+}
+```
+
+And at the largest success (2 199 994 bytes):
+
+```
+HTTP 200
+{
+  "thread": "feat009",
+  "result": {
+    "size": 2199994,
+    "ok": true,
+    "written": 2199994,
+    "readBack": 2199994,
+    "match": true
+  }
+}
+```
+
+The second sweep, on a fresh DO instance (`thread feat009-verify`), reproduced
+the boundary **exactly**: largest SUCCESS 2 199 994, smallest FAILURE 2 199 995,
+verbatim error `string or blob too big: SQLITE_TOOBIG`. A direct 3× re-probe of
+the two boundary values on `feat009` agreed on every trial
+(2 199 994 → `ok=true match=true`; 2 199 995 → `ok=false error=string or blob
+too big: SQLITE_TOOBIG`). The full raw transcripts of both sweeps are in
+`feature_list.json`'s `feat-009` evidence field.
+
+**The error is SQLite's, not ours.** `string or blob too big: SQLITE_TOOBIG` is
+the standard SQLite error raised when a TEXT or BLOB value's length exceeds the
+compiled `SQLITE_MAX_LENGTH` (upstream default 10⁹). Cloudflare's Durable
+Object SQLite build compiles a lower value; the boundary this deployment enforces
+is **2 199 994 bytes accepted, 2 199 995 rejected**, and it is sharp to a single
+byte and deterministic across two DO instances and three repeats.
+
+> **CORRECTED 2026-07-30 (verification pass) — see the follow-up entry below.**
+> This paragraph originally read: "Because the probe row is `(id, blob)` and the
+> filesystem row's load-bearing value is its `content` BLOB, and
+> `SQLITE_MAX_LENGTH` caps a single value (not the row total), the probe measures
+> exactly the limit feat-010's inline path will hit." **The parenthetical was
+> wrong, and the inference it licensed was wrong with it.** The limit is enforced
+> on the **whole serialised row record**, not on one value, so the probe's
+> 2-column row measures a slight *over*-estimate of what feat-010's wider row can
+> hold inline. The 1 MiB threshold below is unaffected (it is 2× under the cap
+> either way), but the reasoning is corrected in the follow-up entry.
+
+**Why exactly 2 199 994 is NOT established.** ~~It is the platform's compiled
+constant, surfaced at INSERT time; I did not derive it and I do not know what
+sets it (it is not a round number in any obvious base, and SQLite's documented
+default is 10⁹).~~ **Superseded — it IS now derived; see the follow-up entry:
+the limit is a total row record of 2 200 000 bytes, and 2 199 994 is that minus
+the 6-byte record header of an `(id, blob)` row.** Nothing in this entry claims
+the number is stable across accounts, regions, or time; it is a measurement of
+this deployment, today, quoted as such.
+
+**Concluded — spillover threshold: 1 MiB (1 048 576 bytes).**
+
+The rule and the margin, stated so feat-010's constant is justified rather than
+magic: **the threshold is the largest power of two not exceeding half the
+measured largest-accepted size.** ½ × 2 199 994 ≈ 1 099 997; the power of two at
+or below that is 2²⁰ = 1 048 576 = 1 MiB.
+
+- **Margin to the hard failure:** 2 199 995 − 1 048 576 = **1 151 419 bytes
+  (≈ 1.10 MiB)**. The threshold sits at **~47.7% of the largest accepted size**,
+  leaving **~52% headroom** below the point SQLite starts rejecting.
+- **Why half, not nearer the edge:** the ceiling is a platform constant of
+  unknown stability — and (per the follow-up entry) one whose *budget is shared
+  with every other column in the row*, so the inline content column never gets
+  the full number. Operating at >50% of a hard cap whose
+  drift is unmeasured couples the filesystem to a number I cannot vouch for; a
+  2× safety factor absorbs a substantial platform-side reduction without any
+  inline write starting to fail. (2 MiB — the intuitive alternative — would leave
+  only ~102 KB / ~4.6% below the failure and would break if Cloudflare lowered
+  the limit by even 5%; rejected.)
+- **Why floored to a power of two:** file-size thresholds are naturally round
+  units, 1 MiB is the size at which "this belongs in object storage, not a
+  database row" is intuitively true to a reviewer, and the round number is
+  trivially defensible in an interview.
+- **Practical effect:** every source file the agent writes (effectively all of
+  them — source is rarely > 1 MiB) stays on the fast inline path; only genuinely
+  large blobs (data/log files, the R2-sized eval task in feat-018) pay an R2
+  round-trip. R2 op cost is negligible inside the included tiers.
+- **feat-010 is to encode this as a constant** (e.g. `SPILLOVER_THRESHOLD = 1 << 20`),
+  routing `content` inline when `size <= SPILLOVER_THRESHOLD` and to R2 otherwise.
+  Its acceptance check (1 KB file inline, 5 MB file in R2) is consistent with
+  this threshold on both sides. *(Forward-looking as of this entry: feat-010 was
+  `not-started` when this was written and is still not-started — nothing in the
+  codebase defines `SPILLOVER_THRESHOLD` yet.)*
+
+**What this measurement does NOT establish:** why the limit is 2 199 994; that it
+is the same on other Cloudflare accounts, colos, or after future platform
+changes; the cost of an inline write near the ceiling (unmeasured — the sweep did
+not time writes); or any limit other than the single-value BLOB length (total
+database size, rows-per-database, statement complexity were not probed and are
+separate SQLite limits). Quoted as "measured at 2 199 994 bytes on this
+deployment, 2026-07-30" — never as a guaranteed property of Durable Objects.
+
+## 2026-07-30 — CORRECTION to feat-009: the cap is the whole row record (2 200 000 bytes), and that derives 2 199 994
+
+**Why this entry exists.** A verification pass re-ran the feat-009 probe and
+found that the entry above states one thing that is false and one thing that is
+needlessly unknown:
+
+1. **False:** "`SQLITE_MAX_LENGTH` caps a single value (not the row total), so
+   the probe measures exactly the limit feat-010's inline path will hit."
+2. **Needlessly unknown:** "Why exactly 2 199 994 is NOT established … it is not
+   a round number in any obvious base."
+
+Both are corrected here. The headline measurement (2 199 994 accepted / 2 199 995
+rejected on the deployed 2-column row) **stands unchanged and is reconfirmed** —
+it is the *interpretation* that was wrong.
+
+**How it surfaced.** Restoring the reverted probe (source preserved in
+`docs/probes/feat-009-ceiling-probe.md`) to re-measure, the
+restored table carried one extra column (`pad TEXT`) so the row shape could be
+varied. Against local `wrangler dev` the boundary came out at **2 199 993
+accepted / 2 199 994 rejected** — exactly **one byte lower** than deployed. One
+byte is precisely the extra record-header byte an additional column costs. A
+per-value limit cannot explain a one-byte shift caused by adding an unrelated,
+*empty* sibling column; a whole-record limit explains it exactly.
+
+**Ran (local `wrangler dev`, table `(id INTEGER PRIMARY KEY, blob BLOB NOT NULL,
+pad TEXT)`).** Boundary located for several row shapes:
+
+| shape | largest accepted | first rejected |
+|---|---|---|
+| `pad=''`, vary blob | blob 2 199 993 | blob 2 199 994 |
+| `pad`=1 000 B, vary blob | blob 2 198 992 | blob 2 198 993 |
+| `pad`=100 000 B, vary blob | blob 2 099 991 | blob 2 099 992 |
+| blob=1 000 B, vary `pad` | pad 2 198 992 | pad 2 198 993 |
+| blob=1 MiB, vary `pad` | (pad 1 151 414) | pad 1 151 415 |
+
+Every rejection carries the same verbatim error as the original sweep:
+`string or blob too big: SQLITE_TOOBIG`.
+
+**Got — one rule fits all of it, with zero exceptions.** Score each row by its
+serialised SQLite record size: a header of `varint(header-length)` + one serial
+type per column (an `INTEGER PRIMARY KEY` is the rowid alias, stored as serial
+type 0 = 1 byte; a BLOB of *n* bytes has serial type `12+2n`, TEXT `13+2n`, each
+itself a varint of 1/2/3/4 bytes for values below 128/16 384/2 097 152/268 435 456),
+plus the payload bytes. Then:
+
+> **A row is accepted iff its total record size ≤ 2 200 000 bytes, and rejected
+> at 2 200 001.**
+
+All eleven boundary observations — the nine local ones above **and the two
+deployed ones from the original sweep, which this pass did not produce** — land
+on exactly 2 200 000 (accepted) or 2 200 001 (rejected). Worked through:
+
+```
+LOCAL  3-col pad=''     blob=2199993 OK   -> 1+1+4+1 hdr + 2199993      = 2200000
+LOCAL  3-col pad=''     blob=2199994 FAIL -> 1+1+4+1 hdr + 2199994      = 2200001
+LOCAL  3-col pad=1e3    blob=2198992 OK   -> 1+1+4+2 hdr + 2198992+1000 = 2200000
+LOCAL  3-col pad=1e3    blob=2198993 FAIL -> 1+1+4+2 hdr + 2198993+1000 = 2200001
+LOCAL  3-col pad=1e5    blob=2099991 OK   -> 1+1+4+3 hdr + 2099991+1e5  = 2200000
+LOCAL  3-col pad=1e5    blob=2099992 FAIL -> 1+1+4+3 hdr + 2099992+1e5  = 2200001
+LOCAL  3-col blob=1e3   pad=2198992  OK   -> 1+1+2+4 hdr + 1000+2198992 = 2200000
+LOCAL  3-col blob=1e3   pad=2198993  FAIL -> 1+1+2+4 hdr + 1000+2198993 = 2200001
+LOCAL  3-col blob=1MiB  pad=1151415  FAIL -> 1+1+4+4 hdr + 1048576+…    = 2200001
+DEPLOY 2-col            blob=2199994 OK   -> 1+1+4   hdr + 2199994      = 2200000
+DEPLOY 2-col            blob=2199995 FAIL -> 1+1+4   hdr + 2199995      = 2200001
+```
+
+**So 2 199 994 is no longer a mystery number.** It is `2 200 000 − 6`, where 6 is
+the record header of an `(INTEGER PRIMARY KEY, BLOB)` row (1 header-length byte +
+1 rowid-alias byte + a 4-byte serial-type varint for a ~2 MB blob). Cloudflare's
+DO SQLite build compiles `SQLITE_MAX_LENGTH` / `SQLITE_LIMIT_LENGTH` to a round
+decimal **2 200 000**, and SQLite applies that limit to the record assembled by
+`OP_MakeRecord`, which is why sibling columns spend the same budget.
+
+**Two further findings, both worth having:**
+
+- **Local and deployed agree exactly.** After accounting for the extra column,
+  local `wrangler dev` and the deployed Worker enforce the *same* 2 200 000-byte
+  constant. The original entry hedged that local limits "are not guaranteed to
+  match production" — correct as a policy, and the deployed measurement was still
+  the right one to take, but for *this* limit they do match.
+- **The probe was slightly optimistic for feat-010's purposes.** feat-010's
+  `files` row is not `(id, blob)`; it carries `path`, `size`, `mtime`, etc. Every
+  one of those columns, plus its serial-type header byte, comes out of the same
+  2 200 000 budget. Inline content therefore caps at `2 200 000 − (header +
+  sibling payload)` — for a row with a 200-byte path and a few integers, on the
+  order of ~2 199 7xx rather than 2 199 994. Immaterial against a 1 MiB
+  threshold; material to anyone who tried to run near the edge.
+
+**Threshold unchanged: 1 MiB (1 048 576 bytes).** The decision does not move —
+if anything this strengthens it, since the correction shows the usable inline
+budget is *less* than the headline number and is shared with columns feat-010
+has not been written yet. But one clause of the original *rationale* is now
+retired: the margin was justified partly by the constant being "non-round and
+unexplained", and it is in fact round and now explained. The margin's remaining
+and sufficient justification is stability, not ignorance: 2 200 000 is a
+compiled platform constant that Cloudflare can change without notice, the
+inline column shares it with siblings, and a 2× factor absorbs both.
+
+**Method caveat — this correction is LOCAL, the headline is DEPLOYED.** The
+multi-shape sweep was run against `wrangler dev`, not the deployed Worker, so
+per this project's own rule it is not resume-grade on its own. What makes it
+trustworthy anyway: the rule it infers *predicts the two deployed data points
+exactly*, and those were measured before this pass and not adjusted. Still, the
+strictly-deployed claim remains only "largest accepted single-BLOB row on a
+2-column table: 2 199 994 bytes, 2026-07-30". **NOT established:** that the
+2 200 000 record rule holds on the deployed build for row shapes other than the
+one 2-column row already measured there (predicted, not observed); that
+2 200 000 is stable across accounts/colos/time; the exact comparison operator in
+Cloudflare's build (whether the compiled constant is 2 200 000 with a `>` test
+or 2 200 001 with a `>=` test — the observable boundary is the same either way).

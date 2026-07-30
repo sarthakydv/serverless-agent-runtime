@@ -2,10 +2,10 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-30 (session 6)
-**Active Feature:** none — feat-008 closed. **M1 is complete.**
-**Next Feature:** feat-004 (R2 round-trip) or feat-009 (SQLite row ceiling
-`[MEASUREMENT]`) — both unblocked, neither started
+**Last Updated:** 2026-07-30 (session 7)
+**Active Feature:** none — feat-009 closed. **M0 + M1 done; M2 started.**
+**Next Feature:** feat-010 (Filesystem with R2 spillover) — both its deps
+(feat-004, feat-009) are done. feat-011 / feat-012 follow it.
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -95,6 +95,34 @@
         platform guarantee; see `docs/DECISIONS.md` for the caveat.
       **The demo recording is NOT done** — human-only work, owned by feat-021.
 
+- [x] **feat-004 — R2 reachability.** Byte-identical round-trip through the
+      bound `R2` bucket in both local `wrangler dev` and the deployed Worker: a
+      fixed 8 KiB non-text payload (every byte value, including nulls and
+      invalid-UTF-8), put then got, compared element-wise with SHA-256. Four
+      independent agreements on one digest (`dc404a61…`): local-written ===
+      local-read === deployed-written === deployed-read === independent-Bun.
+      Gated route; 8 KiB only; one object left in the bucket. (Completed in the
+      session before feat-009; this log and the handoff are reconciled here —
+      full evidence is in `feature_list.json` and `docs/DECISIONS.md`.)
+
+- [x] **feat-009 — DO SQLite BLOB ceiling `[MEASUREMENT]`.** Taken against the
+      **deployed** Worker, not local. A temporary gated route wrote a one-row
+      BLOB of increasing size into the DO's own SQLite; a coarse sweep then a
+      binary search pinned the boundary to a single byte, reproduced on a
+      second fresh DO and re-confirmed 3×. **Largest accepted 2 199 994 bytes;
+      2 199 995 rejected with `Error: string or blob too big: SQLITE_TOOBIG`.**
+      Spillover threshold set at **1 MiB (1 048 576 B)** — the largest power of
+      two ≤ half the ceiling — leaving ~1.10 MiB / ~52 % headroom below the hard
+      failure. The probe route is reverted; the number and the verbatim error
+      live in `docs/DECISIONS.md`. **feat-010 consumes 1 MiB.**
+      **Corrected by a later verification pass:** the cap is on the **whole row
+      record — 2 200 000 bytes** — not on a single value, and `2 199 994 =
+      2 200 000 − 6` (the record header of an `(id, blob)` row), so the constant
+      the margin was hedging as "non-round and unexplained" is in fact round and
+      explained. Because siblings (`path`, `size`, `mtime`) share that budget,
+      feat-010's inline `content` caps slightly below 2 199 994. Threshold
+      unchanged. See the correction entry at the end of `docs/DECISIONS.md`.
+
 - [x] **Cost analysis** for the Workers Paid upgrade, against rates fetched
       2026-07-30. Fixed cost $5/mo; the only Cloudflare line item that scales
       with this project is Dynamic Workers (1,000 unique/mo included, then
@@ -104,30 +132,27 @@
 
 ### What's In Progress
 
-- Nothing. feat-008 closed; no feature is `in-progress`. **feat-009 has not been
-  started** — this session was scoped to feat-008 and nothing else.
+- Nothing. feat-009 closed; no feature is `in-progress`.
 
 ### What's Next
 
-1. **feat-009 — measure the DO SQLite row ceiling `[MEASUREMENT]`.** Tagged as a
-   resume claim, so it must be taken against a **deployed** DO, not local
-   SQLite. Write BLOBs of increasing size until it fails; record the exact
-   failing size and error text, then set the spillover threshold below it with
-   stated margin. **Do not assume 1.5 MB.** It unblocks feat-010 and the whole
-   filesystem chain.
-2. **feat-004 — R2 round-trip, local and deployed.** The "did the account need a
-   card?" question it was written to answer is already settled (a card is on
-   file for Workers Paid), so what is left is the byte-identical round-trip in
-   both environments. feat-010 needs it.
+1. **feat-010 — Filesystem with R2 spillover.** Both deps are done (feat-004 R2,
+   feat-009 ceiling). Encode `SPILLOVER_THRESHOLD = 1 << 20` (1 MiB = 1 048 576 B)
+   — justified in `docs/DECISIONS.md`'s feat-009 entry — and build `src/fs/`
+   against the `files` schema in `docs/ARCHITECTURE.md`, routing `content`
+   inline when `size <= SPILLOVER_THRESHOLD`, else to R2 under
+   `tenant/<id>/<hash>` with the row holding an `r2_key` pointer. Acceptance: a
+   1 KB file stored `inline` and a 5 MB file stored as `r2` (inspect the row),
+   both read back byte-identical.
+2. **feat-011 (glob) and feat-012 (grep)** follow feat-010 — hand-written, no
+   library, documented syntax. feat-013 wires the tool surface.
 3. **Verify deployed, not locally.** Unchanged and still the one process trap.
-   Local `wrangler dev` batches the provider stream: feat-007 measured 5 deltas
-   / 3 distinct arrival moments locally against 85 / 83 deployed, same code,
-   same day. feat-008 used local runs only to check the protocol's shape.
+   feat-009 is the latest example: it was taken deployed precisely because
+   local SQLite limits are not guaranteed to match production. The 10 s
+   eviction probe (feat-008) is the other.
 4. **The demo recording is outstanding and is not an agent's job.** feat-021
-   owns it. `public/client.html` is ready for it: the cursor and the rendered
-   text persist in `localStorage` per thread, so closing the tab mid-stream and
-   reopening restores the pane and replays only what was missed. The secret is
-   deliberately not persisted, so reopening means pasting it again.
+   owns it. `public/client.html` is ready for it (cursor + rendered text persist
+   in `localStorage` per thread; the secret is deliberately not persisted).
 
 ## Blockers / Risks
 
@@ -213,6 +238,17 @@
   used to route around the gate. They would have made the deploy succeed while
   making the architecture claim false, which AGENTS.md rules out explicitly.
 
+## Files Modified — session 7 (feat-009)
+
+- Added (temporary, then reverted): `src/ceiling.ts` (the probe — one-row BLOB
+  write + read-back, verbatim error capture), `scripts/ceiling-probe.ts` (gate →
+  coarse sweep → binary search of the byte gap); DO method `ceilingProbe` and a
+  `ceiling` thread action, both gated.
+- Updated: `docs/DECISIONS.md` (the ceiling entry + the threshold decision + the
+  owed-measurement checkbox), `feature_list.json` (feat-009 `done`, evidence),
+  `progress.md`, `session-handoff.md`.
+- No dependencies added. Zero model tokens spent.
+
 ## Files Modified — session 6 (feat-008)
 
 - Added: `scripts/lib/ws.ts` (a raw-TCP WebSocket client — the only kind that
@@ -295,6 +331,16 @@
       eviction. (c) Evict first, then resume: a 0 ms old instance replayed 812
       events byte-identical to the transcript. Eviction threshold measured at
       **between 9 s and 10 s**, 0/12 at ≤9 s and 6/6 at ≥10 s.
+- [x] feat-004 — R2 byte-identical round-trip, local + deployed; one digest
+      `dc404a61…` agreed four ways (local written/read, deployed written/read,
+      independent Bun).
+- [x] feat-009 — **deployed** DO SQLite BLOB ceiling: largest accepted
+      **2 199 994 B**, **2 199 995 B** rejected with
+      `string or blob too big: SQLITE_TOOBIG`; boundary sharp to one byte,
+      reproduced on a 2nd fresh DO and re-confirmed 3×. Threshold = **1 MiB**
+      (largest pow2 ≤ ½·ceiling), ~52 % headroom. Probe route reverted.
+      Corrected later: the cap is the **whole row record (2 200 000 B)**, and
+      2 199 994 = 2 200 000 − 6 header bytes; sibling columns share the budget.
 
 ## Notes for Next Session
 

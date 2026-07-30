@@ -5,13 +5,15 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0 and M1 are both complete.** The agent loop runs
-  inside the DO (feat-005), the conversation persists in its SQLite and survives
-  a restart (feat-006), tokens stream over a WebSocket into a bare HTML client
-  against the deployed Worker (feat-007), and the stream now survives both a
-  dropped connection and a real eviction (feat-008). **Next is M2, starting with
-  feat-009** — the SQLite row ceiling, a `[MEASUREMENT]` that becomes a resume
-  claim. feat-004 (R2) is equally available.
+- **Current status:** **M0 and M1 are complete, and M2 has its first number.**
+  The agent loop runs inside the DO (feat-005), the conversation persists in its
+  SQLite and survives a restart (feat-006), tokens stream over a WebSocket into
+  a bare HTML client against the deployed Worker (feat-007), and the stream
+  survives both a dropped connection and a real eviction (feat-008). R2
+  round-trips byte-identical locally and deployed (feat-004), and the DO SQLite
+  BLOB ceiling has been measured deployed (feat-009). **Next is feat-010 — the
+  filesystem** — and it consumes feat-009's number: a **1 MiB spillover
+  threshold**.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
   version `a410f505-15ab-4444-9f09-4e05e6dd4d6b`. Every route except `/health`
@@ -37,12 +39,60 @@
 | feat-001 Worker + DO skeleton | **done** | counter survives a `wrangler dev` restart |
 | feat-002 Worker Loader, local | **done** | fresh isolate per call, empty env |
 | feat-003 Worker Loader, deployed **[GATE]** | **done** | gate cleared; `envKeys: []` confirmed on real infrastructure |
-| feat-004 R2 reachability | not-started | **now possible** — account is paid |
+| feat-004 R2 reachability | **done** | byte-identical round-trip, local + deployed (digest `dc404a61…` ×4) |
 | feat-005 Agent loop in the DO | **done** | streamed turn + tool round-trip, proved locally and deployed |
 | feat-006 Transcript + event schema | **done** | history survives a `wrangler dev` restart; turn 2 carries context |
 | feat-007 WebSocket streaming | **done** | 85 tokens rendered one at a time in a bare HTML client, deployed |
 | feat-008 Hibernation + resume | **done** | resume byte-for-byte across a killed socket; eviction proved separately at ~10 s idle |
-| feat-009 SQLite row ceiling | not-started | **next** — `[MEASUREMENT]`, take it deployed |
+| feat-009 SQLite row ceiling `[MEASUREMENT]` | **done** | 2 199 994 B ok / 2 199 995 B `SQLITE_TOOBIG`; threshold **1 MiB** |
+
+## feat-009 — the DO SQLite BLOB ceiling (the number feat-010 consumes)
+
+**Measured against the DEPLOYED Worker, not local.** A temporary gated route
+wrote a one-row BLOB of increasing size into the DO's own SQLite; a coarse sweep
+then a binary search pinned the boundary to a single byte. Reproduced on a
+second fresh DO, and re-confirmed 3× directly.
+
+- **Largest SUCCESS: 2 199 994 bytes** (read back byte-identical).
+- **Smallest FAILURE: 2 199 995 bytes** (= largest success + 1).
+- **Verbatim error:** `Error: string or blob too big: SQLITE_TOOBIG` —
+  SQLite's own length error (the compiled `SQLITE_MAX_LENGTH`; Cloudflare's DO
+  build sets it far below the upstream 10⁹ default).
+- **CORRECTED — the cap is the whole row record, not one value.** A later
+  verification pass re-ran the probe with a variable extra column: the limit is
+  **a total serialised row record of 2 200 000 bytes** (rejected at 2 200 001),
+  and `2 199 994 = 2 200 000 − 6`, the 6 being the record header of an
+  `(INTEGER PRIMARY KEY, BLOB)` row. Eleven boundary observations fit that rule
+  with no exceptions, including the two deployed ones above. **Consequence for
+  feat-010:** `path`/`size`/`mtime` share the same 2 200 000 budget, so inline
+  `content` caps slightly *below* 2 199 994 — immaterial at a 1 MiB threshold,
+  but the probe's number is an over-estimate, not "exactly the limit the inline
+  path hits" as originally written. Local `wrangler dev` enforces the same
+  constant as deployed. Full working in `docs/DECISIONS.md` (last entry).
+- **Why 2 199 994 — now established** (it was originally recorded as an
+  unexplained non-round constant): it is the round decimal 2 200 000 minus the
+  6-byte record header. Still not claimed stable across accounts/colos/time;
+  quote it as "measured at 2 199 994 B on this deployment, 2026-07-30".
+
+**Spillover threshold = 1 MiB (1 048 576 bytes).** Rule: the largest power of
+ two not exceeding half the measured largest-accepted size (½·2 199 994 ≈
+1 099 997 → floored to 2²⁰). That leaves **1 151 419 B (≈1.10 MiB, ≈52 %)** of
+headroom below the hard failure (marginally less once sibling columns are
+counted — see the correction above); the threshold sits at ~47.7 % of the largest
+accepted size. Why half: the ceiling is a compiled platform constant of unknown
+stability whose budget is *shared with every sibling column in the row*, so
+operating at >50 % of it couples the filesystem to a number that cannot be
+vouched for. (2 MiB, the
+intuitive alternative, would leave only ~102 KB / ~4.6 % and break if
+Cloudflare lowered the limit by 5 %.) feat-010 encodes this as
+`SPILLOVER_THRESHOLD = 1 << 20`, routing `content` inline when
+`size <= SPILLOVER_THRESHOLD`, else to R2.
+
+The probe route is **reverted** (mirrors the SSE-probe precedent 36cf911 /
+1ad3e08); the number, the verbatim error and the margin all live in
+`docs/DECISIONS.md`, and the full raw sweep is in `feature_list.json`'s
+feat-009 evidence. The measurement spent **zero model tokens** (it never
+reached the provider).
 
 ## feat-008 — what was built, and the two claims kept apart
 
@@ -652,31 +702,24 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
 
 ## Recommended Next Step
 
-**feat-009 — measure the DO SQLite row ceiling. `[MEASUREMENT]`, so it becomes a
-resume claim.**
-
-Write BLOBs of increasing size (256 KB, 512 KB, 1 MB, 1.5 MB, 2 MB, 4 MB…) until
-it fails, record **the exact failing size and the exact error text** in
-`docs/DECISIONS.md`, then set the spillover threshold below it with a stated
-margin. **Do not assume 1.5 MB because the reference project used it.**
-
-**Take it against a deployed DO, not local SQLite.** It was deliberately skipped
-in earlier sessions for exactly this reason, and the account is paid now, so
-there is no excuse left. Local limits are not guaranteed to match production and
-this number ends up on a resume.
-
-feat-004 (the R2 round-trip) is equally available and is the other dependency of
-feat-010. Its original question — did the account need a card — is already
-settled: a card is on file for Workers Paid. What is left is the byte-identical
-round-trip, locally and deployed.
+**feat-010 — Filesystem with R2 spillover.** Both its dependencies are done
+(feat-004 R2, feat-009 ceiling). The threshold it consumes is **1 MiB
+(1 048 576 B)**, justified in `docs/DECISIONS.md`'s feat-009 entry — encode it as
+`SPILLOVER_THRESHOLD = 1 << 20` and build `src/fs/` against the `files` schema in
+`docs/ARCHITECTURE.md`: route `content` inline when `size <= SPILLOVER_THRESHOLD`,
+else put the bytes to R2 under `tenant/<id>/<hash>` and store an `r2_key`
+pointer. Acceptance: a 1 KB file stored `inline` and a 5 MB file stored as `r2`
+(inspect the row), both read back byte-identical. Then feat-011 (glob) and
+feat-012 (grep), both hand-written, no library.
 
 **Two traps still carried forward:**
 
 - **Verify deployed, not locally.** Local `wrangler dev` coalesces the provider
-  stream; feat-007 measured 5 deltas / 3 distinct arrival moments locally
-  against 85 / 83 deployed, same code, same day. feat-008 used local runs only
-  to check the protocol's shape.
-- **Deploys are not atomic.** feat-008 saw 8/12 upgrades on the new version
-  immediately after `wrangler deploy` and 12/12 after 45 s. There is now a cheap
-  check for it: connect a socket and see whether the `attached` frame carries a
-  field the new version added.
+  stream (feat-007: 5 deltas / 3 moments locally vs 85 / 83 deployed), and its
+  SQLite limits are not guaranteed to match production. feat-009 is the latest
+  instance of the rule: the ceiling was taken deployed precisely because local
+  is the wrong place to measure a number that becomes a resume claim.
+- **Deploys are not atomic.** ~45 s window where the old version still serves a
+  share of traffic. feat-009 hit it again — the route was confirmed live only
+  after a 60 s wait. Cheap check: hit the new route and expect the new shape;
+  if it 404s or returns the old shape, wait.
