@@ -10,4 +10,12 @@ export interface Env {
    * isolate's env.
    */
   ZAI_API_KEY: string;
+  /**
+   * Shared secret gating every route except `/health`. See `src/auth.ts` — it
+   * exists because `/chat` spends z.ai tokens and `/spike` creates a billable
+   * Dynamic Worker, and a `workers.dev` URL is public. Optional in the type on
+   * purpose: `checkAuth` fails closed when it is absent, so a missing binding
+   * refuses traffic instead of serving it.
+   */
+  AGENT_SHARED_SECRET?: string;
 }
