@@ -5,12 +5,19 @@ first, every session.
 
 ## Startup Workflow
 
-1. Run `./init.sh`.
-2. Read `feature_list.json` — pick **one** feature whose dependencies are all
-   `done`. Set it to `in-progress`.
-3. Read `progress.md` and `session-handoff.md` for where the last session left
+1. Run `./init.sh`. It installs, typechecks, tests, and prints the tracker's
+   state: the counts, anything in flight, and the next available feature.
+2. Pick **one** feature whose dependencies are all `done` — `init.sh` names it.
+   Read **only that feature's entry** in `feature_list.json` and set it to
+   `in-progress`.
+3. Read `docs/TASKS.md` for that feature's detail and its acceptance check.
+4. Read `progress.md` and `session-handoff.md` for where the last session left
    off.
-4. Read `docs/TASKS.md` for that feature's detail and its acceptance check.
+
+**Do not read `feature_list.json` end to end.** It is a tracker, not a
+briefing — `init.sh` summarises it and one entry is all a feature needs. The
+same goes for `docs/evidence/`: read a feature's evidence file when you need
+that feature's pasted output, not as background.
 
 **One feature at a time.** No parallel features, no starting the next one
 because the current one is "basically done."
@@ -66,7 +73,10 @@ surface. See `docs/PLAN.md`.
 A feature is done when **all** of these hold:
 
 1. Its acceptance check in `docs/TASKS.md` passed and you saw the output.
-2. Real output is pasted into the `evidence` field in `feature_list.json`.
+2. Real output is pasted **verbatim** into `docs/evidence/<feat-id>.md` — byte
+   for byte, no summarising, no reflowing, no elision. The `evidence` field in
+   `feature_list.json` is one line: the verdict plus that path. The tracker
+   stays small; the record stays whole.
 3. Any measurement it produced is in `docs/DECISIONS.md`.
 4. It is committed.
 
@@ -76,7 +86,14 @@ mark the feature `blocked`.
 ## End of session
 
 Update `progress.md` and `session-handoff.md` before stopping. The next session
-starts cold and has only those files.
+starts cold and has only those files, so **keep them to state** — roughly 150
+lines each: where things are, what is mid-flight, what is blocked, the next
+step, and the invariants a cold session would otherwise learn the hard way.
+
+**Narrative goes to `docs/history/sessions.md`**, which nothing reads at
+startup. Nothing is deleted, only moved. Do not move session narrative into
+`docs/DECISIONS.md` — that file is decisions and measurements, and mixing
+narrative into it is how it stops being usable.
 
 ## Stack
 
