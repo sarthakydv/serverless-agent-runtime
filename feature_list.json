@@ -224,14 +224,6 @@
       ],
       "status": "not-started",
       "evidence": ""
-    },
-    {
-      "id": "feat-023",
-      "name": "Remove all CV/resume scope from this repo",
-      "description": "CV and resume work now lives in the orchestration root, not in project repos. This repo should build and measure; it should not carry the claims. Remove: docs/RESUME-CLAIMS.md (deleted, not emptied); feat-022 'Rewrite resume bullets from measurements' (removed from this list entirely — the work moved, it was not cancelled); and the forward-looking resume/CV framing in AGENTS.md, README.md, docs/PLAN.md, docs/TASKS.md, docs/ARCHITECTURE.md and the remaining feature descriptions. Where a feature's purpose was 'this becomes a resume number', restate what it actually is — a measurement — without the resume framing; do not delete the requirement that it be measured. ONE EXCEPTION, AND IT MATTERS: docs/DECISIONS.md is an append-only record of what was decided and believed at the time. Do NOT rewrite its historical entries to erase the word resume — silently editing a decision log is precisely the failure mode this project exists to avoid. Instead APPEND a dated entry recording that CV scope moved to the orchestration root, and leave every prior entry byte-identical. Done when: `grep -riE 'resume|\\bCV\\b' --exclude-dir=.git --exclude-dir=node_modules .` returns hits ONLY inside docs/DECISIONS.md (historical entries plus the new one), bun run typecheck and bun test still pass, and the deletion of docs/RESUME-CLAIMS.md is a real git deletion.",
-      "dependencies": [],
-      "status": "not-started",
-      "evidence": ""
     }
   ]
 }
