@@ -1,0 +1,6 @@
+# `cloudflare:workers` is a Workers runtime module and does not resolve under
+# Bun. test/preload.ts registers a minimal stand-in so `src/sandbox.ts` can be
+# unit-tested as written rather than split in two to suit the test runner. Read
+# that file for exactly what the stand-in is and is not evidence for.
+[test]
+preload = ["./test/preload.ts"]

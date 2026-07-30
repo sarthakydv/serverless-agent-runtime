@@ -17,15 +17,31 @@
  *    response, so a `Map`, a `BigInt` or a cycle is a failure mode, and it is
  *    one the model can fix if it is told precisely.
  *
- * ## What the sandbox gets, and what it does not
+ * ## What the sandbox gets, and what it does not (feat-015 changed this)
  *
- * `env: {}` and `globalOutbound: null`. The isolate is handed no bindings, no
- * secrets and no network. **It has no filesystem either** — `ctx.fs`, `ctx.http`
- * and `ctx.log` are feat-015's capability stubs and are deliberately not built
- * here, so in this feature the model moves data in and out itself: `read_file`
- * to get the bytes, `input` to hand them to the sandbox, the return value to get
- * an answer back. That is a real limit of feat-014 and it is written down rather
- * than worked around.
+ * `globalOutbound: null` is unchanged: a bare `fetch()` inside the isolate still
+ * gets workerd's own refusal. What changed is `env`, which was `{}` in feat-014
+ * and now holds exactly one key, `host` — a loopback binding whose single method
+ * returns the three capability stubs. `src/sandbox-host.ts` says why it has to be
+ * a loopback binding rather than the stubs themselves.
+ *
+ * So `envKeys` stops being trivially empty and starts being the check: it must
+ * read exactly `["host"]` on every execution. A second key would mean something
+ * reached the sandbox that this file did not put there.
+ *
+ * **The model's code CAN reach `env`, and that is fine — measured, not assumed.**
+ * The harness hands the model's function `ctx` only, and module scope is not
+ * shared, so it would be easy to write down "`user.js` cannot reach `env`". That
+ * sentence is false: `import("cloudflare:workers")` inside the model's module
+ * returns a namespace whose `env` is the isolate's env. The probe found it; the
+ * comment that used to be here did not.
+ *
+ * It is not an escalation, and the reason is the shape of `env` rather than the
+ * unreachability of it: `env` is `{host}`, and `host`'s only method returns the
+ * same three capability stubs `ctx` already holds. Reaching `env` gets the model
+ * a second route to exactly what it was handed. That is why the safety argument
+ * lives in what `env` contains — one binding with one method — and never in who
+ * can see it.
  *
  * ## Two modules, not one
  *
@@ -36,6 +52,9 @@
  * the wrong line; and a syntax error anywhere in the model's code would take
  * the harness down with it, leaving nothing able to report the failure.
  */
+
+import type { SandboxHost } from "./sandbox-host";
+import type { SandboxLogEntry } from "./sandbox";
 
 /** One captured `console` call from inside the isolate. */
 export interface RunLog {
@@ -85,9 +104,36 @@ export interface RunJsResult {
    * a 2 would mean an isolate was reused and "fresh per call" is not true.
    */
   callsInThisIsolate: number;
-  /** Keys of the isolate's `env`. Must be empty. */
+  /**
+   * Keys of the isolate's `env`, read from inside the isolate.
+   *
+   * Was `[]` in feat-014 and must now read exactly `["host"]` — the loopback
+   * binding and nothing else. This is the per-call form of "no credentials in
+   * the sandbox": the isolate reports its own env on every execution, so the
+   * claim is re-taken by every run rather than by one measurement taken once.
+   */
   envKeys: string[];
+  /**
+   * The `ctx.log` rows this run committed in the Durable Object.
+   *
+   * Read out of the DO's own table after the run, not out of the isolate's
+   * reply, so it is the host's record and not the sandbox's account of it —
+   * which is why {@link runCode} cannot fill it in and {@link IsolateRunResult}
+   * exists to say so in the type system.
+   */
+  hostLog: SandboxLogEntry[];
 }
+
+/**
+ * What one execution produced, minus the part only the Durable Object can know.
+ *
+ * `runCode` talks to the isolate; the `ctx.log` rows are in the DO's SQLite and
+ * reading them needs a `before` cursor taken before the run started. Rather than
+ * have `runCode` return an always-empty `hostLog` that a caller has to remember
+ * to overwrite, the type says it cannot produce one. `AgentThread.runSandbox` is
+ * the only thing that completes a {@link RunJsResult}.
+ */
+export type IsolateRunResult = Omit<RunJsResult, "hostLog">;
 
 /** The module map key the model's source is loaded under. */
 export const USER_MODULE = "user.js";
@@ -104,6 +150,11 @@ export const MAIN_MODULE = "main.js";
  *
  * Notes on things that look like details and are not:
  *
+ * - `ctx` is fetched here, once, from the loopback binding, and handed to the
+ *   model's function as its second argument. Note what that is and is not: it
+ *   is where the sandbox's authority is *delivered*, not where it is *bounded*.
+ *   The model's module can reach `env` for itself (see the header), and it gets
+ *   nothing extra by doing so.
  * - The `console` methods are replaced at module scope, which is evaluated
  *   before the dynamic `import()` below. So a `console.log` at the top level of
  *   the model's module is captured too, not just ones inside its function.
@@ -190,7 +241,10 @@ export default {
             : "the default export must be a function, not a " + typeof fn
         );
       }
-      result = await fn(input);
+      // The one thing env is for. capabilities() returns three RPC stubs built
+      // inside the Durable Object, and ctx is those three and nothing else.
+      const ctx = await env.host.capabilities();
+      result = await fn(input, ctx);
     } catch (err) {
       ok = false;
       error = describeError(err);
@@ -276,8 +330,9 @@ export default {
 export async function runCode(
   loader: WorkerLoader,
   code: string,
-  input?: string,
-): Promise<RunJsResult> {
+  input: string | undefined,
+  host: Service<SandboxHost>,
+): Promise<IsolateRunResult> {
   const started = Date.now();
 
   try {
@@ -288,14 +343,19 @@ export async function runCode(
         [MAIN_MODULE]: RUNNER_MODULE,
         [USER_MODULE]: code,
       },
-      // The isolate's entire universe. No bindings, no secrets — the property
-      // feat-003 confirmed on deployed infrastructure, re-asserted per call by
-      // `envKeys` in the result.
-      env: {},
-      // No outbound network at all. feat-015 introduces `ctx.http` as an
-      // allowlisted capability with the Durable Object holding any credential;
-      // until it exists, the honest default is that the sandbox cannot reach
-      // the network rather than that it can reach all of it.
+      // The isolate's entire universe, and the line to read if you want to know
+      // what the sandbox can reach: one loopback binding, whose one method
+      // returns the three capability stubs.
+      //
+      // No `ZAI_API_KEY`, no `AGENT_SHARED_SECRET`, no `R2`, no `LOADER`, no
+      // `DurableObjectState`. Not filtered out — never put in. The Durable
+      // Object's own `env` is not read here at all; `host` is a value the DO
+      // built from `ctx.exports` and passed in.
+      env: { host },
+      // Unchanged from feat-014. `ctx.http` is the sandbox's only route to the
+      // network and it goes through the Durable Object, which is what makes the
+      // allowlist in `src/sandbox.ts` the whole of the outbound policy. A bare
+      // `fetch()` in the isolate still gets workerd's own refusal.
       globalOutbound: null,
     }));
 

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   MAIN_MODULE,
   runCode,
+  type IsolateRunResult,
   RUNNER_MODULE,
   USER_MODULE,
   type RunJsResult,
@@ -11,6 +12,20 @@ import {
   NO_OUTPUT_NOTE,
   SANDBOX_ERROR_PREFIX,
 } from "../src/tools";
+import type { SandboxHost } from "../src/sandbox-host";
+
+/**
+ * The loopback binding, for tests that are not about the loopback binding.
+ *
+ * Since feat-015 `runCode` puts a `Service<SandboxHost>` into the isolate's
+ * `env`. The tests in this file are about how the run request is assembled and
+ * how the reply is normalised — the fake loader never starts an isolate, so
+ * nothing here ever calls `capabilities()`. A sentinel object is therefore more
+ * honest than a mock with a body: the tests assert that *this exact value* is
+ * what reaches `env.host`, and never that it does anything.
+ */
+const HOST_SENTINEL = { sentinel: "the loopback binding" } as unknown as
+  Service<SandboxHost>;
 
 /**
  * Code mode (feat-014), Durable-Object side.
@@ -96,9 +111,9 @@ async function run(
   options: Parameters<typeof fakeLoader>[0],
   code = "export default () => 42;",
   input?: string,
-): Promise<{ result: RunJsResult; calls: Recorded[] }> {
+): Promise<{ result: IsolateRunResult; calls: Recorded[] }> {
   const { loader, calls } = fakeLoader(options);
-  return { result: await runCode(loader, code, input), calls };
+  return { result: await runCode(loader, code, input, HOST_SENTINEL), calls };
 }
 
 describe("how the isolate is asked to run", () => {
@@ -122,16 +137,24 @@ describe("how the isolate is asked to run", () => {
     expect(RUNNER_MODULE).not.toContain("marker-8f13");
   });
 
-  test("the isolate is fresh, unnamed, and holds nothing of ours", async () => {
+  test("the isolate is fresh, unnamed, and holds exactly one loopback binding", async () => {
     // Three separate claims, all of them load-bearing:
-    //   name null  -> not cached, so "a fresh isolate per call" stays true
-    //   env {}     -> no bindings and no secrets in sandbox scope
-    //   outbound null -> no network; feat-015 introduces an allowlisted ctx.http
-    const { calls } = await run({ reply: isolateReply() });
+    //   name null     -> not cached, so "a fresh isolate per call" stays true
+    //   env           -> feat-015: one key, `host`, and nothing else
+    //   outbound null -> no bare network; ctx.http is the only route out
+    const { loader, calls } = fakeLoader({ reply: isolateReply() });
+    await runCode(loader, "export default () => 42;", undefined, HOST_SENTINEL);
 
     expect(calls[0]!.name).toBeNull();
-    expect(calls[0]!.code.env).toEqual({});
     expect(calls[0]!.code.globalOutbound).toBeNull();
+
+    // **The failure mode of this test is a sandbox that was handed something.**
+    // One key, and its value is the binding the Durable Object passed in — not
+    // a copy, not a wrapper, and nothing alongside it. A binding, a secret or
+    // anything else reaching the isolate shows up here as a second key.
+    const env = calls[0]!.code.env as Record<string, unknown>;
+    expect(Object.keys(env)).toEqual(["host"]);
+    expect(env.host).toBe(HOST_SENTINEL);
   });
 
   test("input crosses the boundary as data in the request body", async () => {
@@ -246,13 +269,32 @@ describe("what comes back", () => {
   });
 });
 
+/**
+ * The Durable Object's `runSandbox`, stood in for.
+ *
+ * `createRunJsTool` takes a run function since feat-015, not a `WorkerLoader`,
+ * so the fake loader is reached through this. `hostLog` is `[]` because the
+ * `ctx.log` rows live in the DO's SQLite and only the DO can read them — that
+ * is the whole reason `runCode` returns an `IsolateRunResult` and the DO is what
+ * completes a `RunJsResult`.
+ */
+function runViaLoader(loader: WorkerLoader) {
+  return async (code: string, input?: string): Promise<RunJsResult> => ({
+    ...(await runCode(loader, code, input, HOST_SENTINEL)),
+    hostLog: [],
+  });
+}
+
 describe("what the model reads", () => {
   async function callTool(
     options: Parameters<typeof fakeLoader>[0],
     args: { code: string; input?: string },
   ): Promise<{ text: string; details: RunJsResult }> {
     const { loader } = fakeLoader(options);
-    const result = await createRunJsTool(loader).execute("call-1", args as never);
+    const result = await createRunJsTool(runViaLoader(loader)).execute(
+      "call-1",
+      args as never,
+    );
     const first = result.content[0];
     return {
       text: first !== undefined && first.type === "text" ? first.text : "",
@@ -352,7 +394,10 @@ describe("what the model reads", () => {
     // created is the practical half of the distinction.
     const { loader, calls } = fakeLoader({ reply: isolateReply() });
     await expect(
-      createRunJsTool(loader).execute("call-1", { code: "   \n" } as never),
+      createRunJsTool(runViaLoader(loader)).execute(
+        "call-1",
+        { code: "   \n" } as never,
+      ),
     ).rejects.toThrow("`code` is empty");
     expect(calls).toHaveLength(0);
   });

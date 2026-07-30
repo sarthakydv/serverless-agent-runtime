@@ -1,6 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
-import { runCode, type RunJsResult } from "../code-mode";
+import type { RunJsResult } from "../code-mode";
 
 /**
  * `run_js` — the code-mode tool (feat-014).
@@ -41,10 +41,9 @@ import { runCode, type RunJsResult } from "../code-mode";
  * isolate, they share no state, and the sandbox cannot touch the filesystem. So
  * `"sequential"` is giving up real concurrency, and it is chosen anyway:
  *
- * - **feat-015 makes it mandatory.** `ctx.fs` turns `run_js` into a mutator of
- *   the same `FileStore` the file tools race over. Declaring it parallel now
- *   would mean a later feature quietly changes execution semantics; a flag that
- *   has to flip from unsafe to safe is a flag that gets forgotten.
+ * - **feat-015 has made it mandatory.** `ctx.fs` is now real, so `run_js` is a
+ *   mutator of the same `FileStore` the file tools race over. What was a
+ *   forward-looking choice in feat-014 is load-bearing from this feature on.
  * - **Ordering is what the transcript is for.** feat-013's first deployed batch
  *   returned seven results in an order unrelated to the order requested. The
  *   eval harness (feat-017) reads that transcript to decide what happened; an
@@ -77,27 +76,45 @@ const runJsSchema = Type.Object({
   code: Type.String({
     description:
       "JavaScript module source. It must have a default export that is a " +
-      "function; that function is called with `input` and its return value is " +
-      "sent back to you (it may be async). Standard JavaScript only — no " +
-      "TypeScript type annotations, no imports, no require. There is no " +
-      "filesystem and no network inside the sandbox: read files with read_file " +
-      "and pass what you need through `input`. console.log/warn/error output is " +
-      "captured and returned. Each call gets a brand new sandbox, so nothing " +
-      "you define survives to the next call.",
+      "function; it is called as fn(input, ctx) and its return value is sent " +
+      "back to you (it may be async). Standard JavaScript only — no TypeScript " +
+      "type annotations, no imports, no require. `ctx` gives you the same " +
+      "filesystem the file tools use: `await ctx.fs.read(path)` returns the " +
+      "text or null, `await ctx.fs.write(path, text)`, `await " +
+      "ctx.fs.list(dir)`, `await ctx.fs.remove(path)`. `await " +
+      "ctx.http.fetch(url)` does a GET, but only to allow-listed origins and it " +
+      "will throw for anything else. `await ctx.log.info(...)` (also .warn and " +
+      ".error) writes a line into the server's log. EVERY ctx call is " +
+      "asynchronous and you must await it — work you do not await is discarded " +
+      "when your function returns, with no error. Plain `fetch()` does not work " +
+      "— use ctx.http. console.log/warn/error output is captured and returned. " +
+      "Each call gets a brand new sandbox, so nothing you define survives to " +
+      "the next call, but files written through ctx.fs do.",
   }),
   input: Type.Optional(
     Type.String({
       description:
-        "Text handed to your function as its single argument. This is how file " +
-        "content gets into the sandbox — pass the string read_file returned " +
+        "Text handed to your function as its first argument. Useful for data " +
+        "that is not in a file, or for passing a string you already read " +
         "rather than pasting it into `code`, which avoids escaping mistakes. " +
         "If you need structured data, pass JSON and parse it inside.",
     }),
   ),
 });
 
+/**
+ * `runSandbox` is the Durable Object's own method, passed in rather than
+ * reached for.
+ *
+ * feat-015 changed what this parameter is, and the change is worth noticing:
+ * feat-014 handed this factory the raw `WorkerLoader` binding, so the tool layer
+ * held a Cloudflare binding. It no longer does. Creating the isolate, binding
+ * the tenant, and reading back the `ctx.log` rows all happen inside the DO now,
+ * and this module holds a function. One less place a binding lives is one less
+ * place it can be handed somewhere.
+ */
 export function createRunJsTool(
-  loader: WorkerLoader,
+  runSandbox: (code: string, input?: string) => Promise<RunJsResult>,
 ): AgentTool<typeof runJsSchema, RunJsResult> {
   return {
     name: "run_js",
@@ -107,10 +124,12 @@ export function createRunJsTool(
       "Run JavaScript you write in a fresh, isolated sandbox and get its " +
       "result back. Use it for anything that has to be exact — arithmetic, " +
       "counting, parsing, sorting, aggregating — instead of working it out in " +
-      "your head. Write a module with a default-export function; it receives " +
-      "the `input` string and whatever it returns comes back to you, along " +
-      "with everything it logged. If it throws, you get the error message and " +
-      "stack so you can fix the code and run it again.",
+      "your head, and for file work that would take several tool calls. Write " +
+      "a module with a default-export function; it is called as fn(input, ctx) " +
+      "and whatever it returns comes back to you, along with everything it " +
+      "logged. `ctx.fs` is this thread's filesystem — the same files the file " +
+      "tools see. If it throws, you get the error message and stack so you can " +
+      "fix the code and run it again.",
     parameters: runJsSchema,
     async execute(_toolCallId, { code, input }) {
       if (code.trim().length === 0) {
@@ -119,16 +138,20 @@ export function createRunJsTool(
         throw new Error("`code` is empty; there is nothing to run");
       }
 
-      const details = await runCode(loader, code, input);
+      const details = await runSandbox(code, input);
 
       // Deliberately narrower than `details`: `elapsedMs`, `callsInThisIsolate`
       // and `envKeys` are evidence for us, not information for the model, and
       // they are already persisted in the `events` table through `details`.
+      // `hostLog` is the exception — the model wrote those lines and should be
+      // able to read them back — and it is omitted when empty so a model that
+      // never used `ctx.log` is not shown an empty field to wonder about.
       const visible = {
         ok: details.ok,
         ...("result" in details ? { result: details.result } : {}),
         resultType: details.resultType,
         logs: details.logs,
+        ...(details.hostLog.length > 0 ? { hostLog: details.hostLog } : {}),
         error: details.error,
         failedAt: details.failedAt,
       };
@@ -154,7 +177,11 @@ export function createRunJsTool(
         };
       }
 
-      if (details.resultType === "undefined" && details.logs.length === 0) {
+      if (
+        details.resultType === "undefined" &&
+        details.logs.length === 0 &&
+        details.hostLog.length === 0
+      ) {
         return {
           content: [{ type: "text", text: `${NO_OUTPUT_NOTE}\n${body}` }],
           details,

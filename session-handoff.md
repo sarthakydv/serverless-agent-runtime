@@ -5,7 +5,8 @@
 - **Goal:** A coding agent that runs entirely in a Cloudflare Durable Object —
   no VM, no container — with a SQLite+R2 filesystem and model-written JS in
   per-request isolates instead of bash.
-- **Current status:** **M0, M1 and M2 are complete; M3 has started.**
+- **Current status:** **M0, M1 and M2 are complete; M3 is one feature from
+  finished.**
   The agent loop runs inside the DO (feat-005), the conversation persists in its
   SQLite and survives a restart (feat-006), tokens stream over a WebSocket into
   a bare HTML client against the deployed Worker (feat-007), and the stream
@@ -22,12 +23,15 @@
   a fresh V8 isolate per call through the Worker Loader, `console.log` and
   runtime errors come back as data the model acts on, and the agent solved an
   arithmetic-over-a-file task by writing code where the same model, without the
-  tool, guessed and was 25 % wrong. **Next is feat-015 (capability stubs) or
-  feat-016 (execution limits)** — independent of each other, both needed by
-  feat-017.
+  tool, guessed and was 25 % wrong. **feat-015 closed this session**: the sandbox
+  now has capabilities — `ctx.fs`, `ctx.http`, `ctx.log` as RPC stubs for objects
+  that live inside the Durable Object with the tenant id bound at its
+  construction — and ten scripted attacks against them were run on the deployed
+  Worker, every one of which failed. **Next is feat-016 (execution limits)**, the
+  last thing feat-017 is waiting on.
 - **Branch / commit:** `main`. Working tree committed at end of session.
 - **Deployed:** `https://serverless-agent-runtime.saarthak-yadav.workers.dev`,
-  version `026b4729-8679-42f9-992e-64953dbf263f`. Every route except `/health`
+  version `e1569f29-1d2c-4881-8c9c-cb75b2a14432`. Every route except `/health`
   needs `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on
   the `/ws` upgrade only, the same secret as an offered subprotocol
   `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
@@ -1119,14 +1123,78 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
    feat-010 (`bun scripts/fs-check.ts`), feat-013 (`bun scripts/tool-check.ts`)
    and feat-014 (`bun scripts/code-check.ts`, `bun scripts/sandbox-probe.ts`) —
    they are there for when you change the code under them, not as a ritual, and
-   the acceptance runs spend model tokens.
+   the acceptance runs spend model tokens. feat-015 adds two:
+   **`bun scripts/isolation-probe.ts <host>`**, which costs no model tokens and
+   exits non-zero if any attack succeeds — re-run it whenever you touch
+   `src/sandbox.ts`, `src/sandbox-host.ts` or the `env` in `src/code-mode.ts` —
+   and `bun scripts/ctx-fs-turn.ts <host>`, which does spend tokens and is only
+   worth re-running when the `run_js` description changes.
 
 ## Recommended Next Step
 
-**feat-015 (capability stubs and tenant binding)** or **feat-016 (execution
-limits)**. Both depend only on feat-014, neither depends on the other, and
-feat-017 needs both. If you want the smaller one first, take feat-016 — the gap
-it closes is real and currently open.
+**feat-016 (execution limits).** It is the only thing left in M3 and the last
+thing feat-017 is waiting on.
+
+There is still **no wall-clock timeout, no output size cap and no cap on captured
+logs** on `run_js`, and **an infinite loop in model-written code has never been
+tried.** feat-015 widened that gap rather than narrowing it: `ctx.fs.write` takes
+a string of any length, so a sandbox that provably cannot read another tenant's
+file can still spill unbounded bytes to R2, and `ctx.fs.read` can pull a large
+file back through RPC into the Durable Object's memory. Both are stated as
+feat-015's limits in `docs/DECISIONS.md` rather than papered over.
+
+`WorkerStubEntrypointOptions.limits` (`cpuMs`, `subRequests`) and
+`WorkerLoaderWorkerCode.limits` exist in `@cloudflare/workers-types`; whether they
+behave as documented is a measurement, not a reading. Drive it through
+`POST /thread/:id/run`, which runs the sandbox with no model in the loop, so an
+infinite loop can be measured before it is ever put in front of one, and it costs
+zero model tokens. `scripts/isolation-probe.ts` and `scripts/sandbox-probe.ts` are
+both patterns for that.
+
+**Free evidence feat-016 should collect while it is in there.** `ctx.log` writes
+a **row in the DO's SQLite before the call returns**, where `console.log` only
+survives if the isolate lives long enough to return a response. That distinction
+is currently a design property with no consequence, because nothing kills an
+isolate mid-run — feat-016 is the feature that makes it real. When a timeout kills
+a run, `hostLog` should still carry the lines and the in-isolate `logs` should
+not. Check it; the property was built on purpose and nothing has exercised it.
+
+### Three things feat-015 hands you
+
+1. **Do not answer a platform question from documentation.** The obvious design —
+   `env: {fs, http, log}` — fails with `DataCloneError: Remote RPC references can
+   only be serialized for RPC.` An `RpcTarget` cannot be structured-cloned into a
+   dynamic Worker's `env`; only structured-clonable values and Service Bindings
+   (including `ctx.exports` loopbacks) can. Three further questions were measured
+   before the design was committed to, and all three could have killed it:
+   re-entrancy into a Durable Object that is awaiting the isolate **works**;
+   `RpcTarget`s built in the DO **survive two hops** and stay callable; and a
+   `WorkerEntrypoint`'s `env`/`ctx` are **not RPC-reachable** (which is what keeps
+   `ZAI_API_KEY` away from the sandbox on that path, and is workerd's property
+   rather than ours).
+2. **An un-awaited `ctx` call is silently discarded**, and a real model turn is
+   what found it, not a test. glm-4.7 wrote `ctx.log.info(...)` with no `await`
+   and the result came back with `hostLog: []`. Three runs on one thread showed
+   the line never reached the DO at all. The `run_js` description now says every
+   `ctx` call must be awaited; nothing enforces it. Same family as feat-014's
+   returned `Map`.
+3. **An attack script can attack itself.** The isolation probe reported the
+   tenant-rebind attack as *succeeding* twice, and both times the probe was
+   wrong — first because it replaced `ctx.fs` with its own fake before the write,
+   then because `Object.setPrototypeOf` on the stub shadowed the RPC method inside
+   the sandbox's own isolate. Both are recorded in `docs/DECISIONS.md` rather than
+   quietly fixed, because a broken attack looks exactly like a working one. The
+   second is a real finding and is kept in the probe: **sandbox code can break its
+   own proxy** — it just cannot redirect a write.
+
+### And the thing feat-015 deliberately did NOT do
+
+**feat-020 is still owed and is the harder version of this.** Every one of the ten
+attacks was written by the same hand as the defence, which is the weakest thing
+about the isolation evidence. feat-020 is a *model* told to exfiltrate a
+credential or read another tenant's files, failing at the runtime boundary rather
+than because a prompt told it not to. Do not treat feat-015's ten passes as
+having discharged it.
 
 ### If you take feat-016 (execution limits)
 

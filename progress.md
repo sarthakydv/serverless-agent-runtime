@@ -2,13 +2,13 @@
 
 ## Current State
 
-**Last Updated:** 2026-07-31 (session 12)
-**Active Feature:** none — feat-014 closed. **M0, M1, M2 are done and M3 has
-started.** Code mode is real: model-written JavaScript runs in a fresh V8
-isolate per call and the model uses it unprompted to compute rather than guess.
-**Next Feature:** feat-015 (capability stubs and tenant binding) or feat-016
-(execution limits) — both depend only on feat-014 and neither depends on the
-other.
+**Last Updated:** 2026-07-31 (session 13)
+**Active Feature:** none — feat-015 closed. **M0, M1, M2 are done and M3 is one
+feature from finished.** The sandbox now has capabilities — `ctx.fs`, `ctx.http`,
+`ctx.log` as RPC stubs for objects that live inside the Durable Object — and ten
+attacks against them were run on the deployed Worker, all of which failed.
+**Next Feature:** feat-016 (execution limits). It is now the only thing standing
+between here and feat-017.
 
 > The z.ai key in `~/.pi/agent/auth.json` was exposed in session 2 by a failed
 > redaction and **has been rotated** — no action outstanding. `ZAI_API_KEY` in
@@ -246,34 +246,55 @@ other.
       `ok: true, result: {}` — fixed. It runs **JavaScript, not TypeScript**; the
       Worker Loader has no `ts` module type, measured, and the docs were
       corrected rather than a compiler added.
+- [x] **feat-015** — Capability stubs and tenant binding. `ctx` is `{fs, http,
+      log}`, three RPC stubs for `RpcTarget` objects that live **inside the
+      Durable Object** (`src/sandbox.ts`), built by `AgentThread.capabilities()`
+      from `this.fs` and a log callback — and no binding. **Ten attacks run
+      deployed, all of which failed** (`bun scripts/isolation-probe.ts`, zero
+      model tokens, exits non-zero if any succeeds): credentials out of
+      `env`/`globalThis`/`process`, out of the stub's own properties, through the
+      prototype chain and the `Function` constructor; rebinding the tenant id
+      five ways then writing 1 MiB and reading the R2 key back through a route
+      the sandbox cannot influence; another tenant's path in 13 spellings against
+      a file that really exists in a second Durable Object; ten attacker-chosen
+      URLs through `ctx.http`. Every byte of sandbox output was swept for the
+      deployed shared secret — provably the deployed value, since the probe
+      authenticates with it. **Two corrections came out of measuring:** model
+      code *can* reach the isolate's `env` via `import("cloudflare:workers")`
+      (not an escalation — `env` is `{host}` and `host` returns the same three
+      stubs), and an **un-awaited `ctx` call is silently discarded** (found by a
+      real model turn, fixed in the tool description). `docs/DECISIONS.md`
+      separates what is structural from what is workerd's behaviour and from what
+      merely happens not to work today.
 
 ### What's In Progress
 
-- Nothing. feat-014 closed; no feature is `in-progress`.
+- Nothing. feat-015 closed; no feature is `in-progress`.
 
 ### What's Next
 
-1. **feat-015 (capability stubs and tenant binding)** or **feat-016 (execution
-   limits)**. Both depend only on feat-014, neither depends on the other, and
-   feat-017 needs both. feat-016 is the smaller and closes a real gap — there
-   is currently **no timeout, no output cap and no log cap** on `run_js`, and
-   an infinite loop in model-written code has never been tried.
-2. **What feat-014 hands feat-015, and what it must not undo.** The sandbox
-   today has `env: {}` and `globalOutbound: null`, measured deployed: workerd
-   itself refuses an outbound `fetch` with *"This worker is not permitted to
-   access the internet via global functions like fetch(). It must use
-   capabilities (such as bindings in 'env') to talk to the outside world."*
-   That is the **absence** of capability, not a mediated one. Introducing
-   `ctx.fs`/`ctx.http`/`ctx.log` means handing the isolate something, and the
-   claim in `docs/RESUME-CLAIMS.md` turns on what that something is. `envKeys`
-   is already carried on every `run_js` result — feat-015 should keep it there,
-   because it is what re-establishes the claim per call rather than once.
-3. **`run_js` declares `executionMode: "sequential"` and feat-015 makes that
-   mandatory.** In feat-014 it was a choice with a cost (concurrent isolates
-   are safe when the sandbox has no filesystem); the moment `ctx.fs` exists it
-   is a correctness requirement against the same `FileStore` the file tools
-   race over. Do not relax it. Note the honest edge: `echo` declares no mode at
-   all, which is harmless and is asserted as such in `test/tools.test.ts`.
+1. **feat-016 (execution limits)** — the only remaining M3 feature, and the last
+   thing feat-017 is waiting on. There is still **no timeout, no output cap and
+   no log cap** on `run_js`, and an infinite loop in model-written code has
+   never been tried. feat-015 made the gap wider, not narrower: `ctx.fs.write`
+   has no size limit, so a sandbox that cannot read another tenant's file can
+   still spill unbounded bytes to R2. `WorkerStubEntrypointOptions.limits`
+   (`cpuMs`, `subRequests`) and `WorkerLoaderWorkerCode.limits` exist in the
+   types; whether they behave as documented is a measurement, not a reading.
+   Drive it through `POST /thread/:id/run`, which costs no model tokens.
+2. **What feat-015 hands feat-016, and what it must not undo.** `ctx.log` writes
+   a **row** in the DO's SQLite before the call returns, unlike `console.log`
+   which only exists if the isolate lives long enough to return a response. That
+   distinction has no consequence yet — nothing kills an isolate mid-run — and
+   **feat-016 is what makes it matter.** When a timeout kills a run, the
+   `hostLog` rows should still be there and the in-isolate `logs` should not be.
+   Check that; it is free evidence for a property that was built on purpose.
+3. **`run_js` declares `executionMode: "sequential"` and it is now load-bearing.**
+   In feat-014 it was a forward-looking choice (concurrent isolates were safe
+   when the sandbox had no filesystem); `ctx.fs` reaches the same `FileStore` the
+   file tools race over, so it is now the same requirement the seven of them
+   make. Do not relax it. Honest edge: `echo` declares no mode at all, which is
+   harmless and is asserted as such in `test/tools.test.ts`.
 4. **It runs JavaScript, not TypeScript, and the docs now say so.** The Worker
    Loader has no `ts` module type; `export default (x: string): number => …`
    is a load-time `SyntaxError: Unexpected token ':'`, measured deployed. No
@@ -655,17 +676,33 @@ Reference material: camelAI's write-up on moving off VMs, and
 https://github.com/qaml-ai/camelAI. We are reproducing the architectural idea
 at one-person scale, not the product.
 
-**M0, M1 and M2 are complete and M3 has started** (feat-001 → feat-014). What
-is left in M3 is feat-015 (capability stubs) and feat-016 (execution limits);
-they are independent of each other and feat-017 needs both.
+**M0, M1 and M2 are complete and M3 is nearly done** (feat-001 → feat-015). The
+only thing left in M3 is **feat-016 (execution limits)**, which feat-017 needs
+along with feat-015.
 
-**The one thing to carry forward from feat-013, now discharged for `run_js`:**
+**The two things to carry forward from feat-015:**
+
+1. **Do not answer a platform question from documentation.** The intended
+   `env: {fs, http, log}` failed with `DataCloneError: Remote RPC references can
+   only be serialized for RPC.` — an `RpcTarget` cannot be structured-cloned into
+   a dynamic Worker's `env`. The shape that works is one `ctx.exports` loopback
+   binding (`src/sandbox-host.ts`) whose single method returns the stubs. Three
+   further questions were measured before the design was committed to:
+   re-entrancy into the awaiting DO works, `RpcTarget`s built in the DO survive
+   two hops, and a `WorkerEntrypoint`'s `env`/`ctx` are not RPC-reachable.
+2. **An un-awaited `ctx` call is silently discarded**, and a real model turn is
+   what found it — glm-4.7 wrote `ctx.log.info(...)` with no `await` and got
+   `hostLog: []`. The `run_js` description now says every `ctx` call must be
+   awaited. Same family as feat-014's returned `Map`: a wrong answer wearing a
+   right one's clothes.
+
+**The one thing to carry forward from feat-013, now load-bearing for `run_js`:**
 a model emits a whole plan as **one batch of tool calls in one assistant
 message**, and pi's loop executes a batch under `Promise.all` unless some tool
 in it sets `executionMode: "sequential"`. Every file tool sets it, and `run_js`
-now does too — deliberately, since feat-014's sandbox shares nothing, but
-feat-015's `ctx.fs` makes it a correctness requirement. Any capability stub that
-writes must set it as well. `echo` sets nothing, which is harmless and is
+does too. In feat-014 that was a forward-looking choice; feat-015's `ctx.fs`
+reaches the same `FileStore` the file tools write to, so it is now the same
+shared-resource argument the seven of them make. Do not relax it. `echo` sets nothing, which is harmless and is
 asserted as such rather than rounded off.
 
 **The one thing to carry forward from feat-014:** the dangerous failure is the

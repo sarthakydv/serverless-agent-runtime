@@ -14,6 +14,12 @@ import {
   type FsCheckResult,
 } from "./fs";
 import { runCode, type RunJsResult } from "./code-mode";
+import {
+  createCapabilities,
+  type SandboxCapabilities,
+  type SandboxLogEntry,
+} from "./sandbox";
+import type { SandboxHost, SandboxProps } from "./sandbox-host";
 import { runSpike, type SpikeResult } from "./isolate";
 import { resolveModel } from "./model";
 import { R2_SPIKE_PREFIX, roundTrip, type R2RoundTripResult } from "./r2";
@@ -106,8 +112,9 @@ export class AgentThread extends DurableObject<Env> {
    * It is constructed with `this.tenantId` — the value captured from the DO's
    * own identity a few lines above — so the R2 key prefix is bound here, at
    * construction, exactly like every other tenant-scoped thing in this class.
-   * No method takes a tenant, and feat-015's capability stubs will hand the
-   * sandbox this object rather than the raw `R2` binding.
+   * No method takes a tenant, and feat-015's capability stubs hand the sandbox
+   * a narrow face on *this object* rather than the raw `R2` binding — see
+   * {@link capabilities} and `src/sandbox.ts`.
    */
   private readonly fs: FileStore;
 
@@ -179,6 +186,18 @@ export class AgentThread extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS meta (
         key    TEXT PRIMARY KEY,
         value  INTEGER NOT NULL
+      );
+    `);
+
+    // feat-015. `ctx.log` writes here, one row per line, so a line the sandbox
+    // logged is committed before the call returns rather than living in an
+    // array that dies with the isolate.
+    ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS sandbox_logs (
+        seq    INTEGER PRIMARY KEY,
+        ts     INTEGER NOT NULL,
+        level  TEXT NOT NULL,
+        text   TEXT NOT NULL
       );
     `);
 
@@ -271,26 +290,126 @@ export class AgentThread extends DurableObject<Env> {
     return createThreadTools(
       this.fs,
       (text) => this.recordEcho(text),
-      this.env.LOADER,
+      (code, input) => this.runSandbox(code, input),
     );
   }
 
   /**
-   * feat-014 — run one piece of source in a fresh isolate, with no model
-   * involved.
+   * feat-015 — everything the sandbox is allowed to do.
    *
-   * The same call `run_js` makes, reachable over HTTP so the sandbox's
-   * behaviour can be measured without spending a single token: what a syntax
-   * error reports, whether `console.log` survives the boundary, whether
-   * `envKeys` is still empty, whether outbound `fetch` is really blocked. It is
-   * to `run_js` what `/spike` is to the Worker Loader, and it exists for the
-   * same reason — evidence should be cheap enough to re-take.
+   * **This is the only place the sandbox's authority is decided, and it is one
+   * expression long on purpose.** `createCapabilities` is handed `this.fs` —
+   * the `FileStore` constructed above with `this.tenantId`, which came from the
+   * DO's own identity in the constructor — and a callback that writes a row in
+   * this DO's SQLite. It is handed no binding: not `env.R2`, not `env.LOADER`,
+   * not `env.ZAI_API_KEY`, not `this.ctx`. Whatever the sandbox can do, it does
+   * through the three objects built here.
    *
-   * It creates a billable Dynamic Worker per call, which is why it is behind
-   * the shared-secret gate along with everything else except `/health`.
+   * It is a **public RPC method** because {@link SandboxHost} has to call it,
+   * and a loopback binding reaches this class exactly the way the Worker does.
+   * That is not a widening: everything on this class's RPC surface is already
+   * reachable by the Worker, which is the trusted side. The sandbox is not on
+   * that surface — it holds stubs for the three objects this returns, and
+   * `src/sandbox.ts` is the argument about what those three can do.
    */
-  runJs(code: string, input?: string): Promise<RunJsResult> {
-    return runCode(this.env.LOADER, code, input);
+  capabilities(): SandboxCapabilities {
+    return createCapabilities(this.fs, (level, text) =>
+      this.appendSandboxLog(level, text),
+    );
+  }
+
+  /**
+   * The loopback binding the isolate reaches {@link capabilities} through, with
+   * this thread's id bound into its props.
+   *
+   * `this.tenantId` — captured in the constructor from the DO's own identity —
+   * is written into `props` here, at the moment the binding is created, and it
+   * is the only thing in there. Sandbox code cannot supply props, cannot read
+   * them (`env.host.ctx` is not exposed over RPC — measured, see
+   * `docs/DECISIONS.md`), and calls `capabilities()` with no arguments. There
+   * is no parameter anywhere on this path that names a thread.
+   */
+  private sandboxHost(): Service<SandboxHost> {
+    // `ctx.exports` is typed `Cloudflare.Exports`, which is `{}` until a
+    // project declares `Cloudflare.GlobalProps`. Narrowed to the single export
+    // this class uses rather than cast to `any`, so the shape stays checked.
+    const exports = this.ctx.exports as unknown as {
+      SandboxHost: (opts: { props: SandboxProps }) => Service<SandboxHost>;
+    };
+    return exports.SandboxHost({ props: { thread: this.tenantId } });
+  }
+
+  /**
+   * Run one piece of source in a fresh isolate and complete its result.
+   *
+   * Everything that runs model-written code goes through here: the `run_js`
+   * tool, and `POST /thread/:id/run`. Two callers, one path, so a probe cannot
+   * accidentally be measuring a weaker sandbox than the model gets.
+   *
+   * **`POST /thread/:id/run` is why the second caller exists.** It drives this
+   * with no model in the loop, so the sandbox's behaviour can be measured
+   * without spending a token: what a syntax error reports, whether `console.log`
+   * survives the boundary, what `envKeys` reads, whether outbound `fetch` is
+   * really blocked. Every attack in `scripts/isolation-probe.ts` is a piece of
+   * source posted to that route — ten of them, deployed, for zero model tokens.
+   * It creates a billable Dynamic Worker per call, which is why it is behind the
+   * shared-secret gate along with everything else except `/health`.
+   *
+   * The `hostLog` half is why this method exists rather than each caller calling
+   * `runCode`: the `ctx.log` rows live in this DO's SQLite, and reading the ones
+   * this run wrote needs a cursor taken *before* it started. `runCode` returns
+   * an `IsolateRunResult`, which is a `RunJsResult` minus that field, so
+   * forgetting this step is a type error rather than a silently empty log.
+   */
+  async runSandbox(code: string, input?: string): Promise<RunJsResult> {
+    const before = this.read("sandbox_logs");
+    const isolate = await runCode(
+      this.env.LOADER,
+      code,
+      input,
+      this.sandboxHost(),
+    );
+    return { ...isolate, hostLog: this.sandboxLogsSince(before) };
+  }
+
+  /**
+   * Commit one `ctx.log` line and return the number this thread gave it.
+   *
+   * A row, not an array in memory: the point of `ctx.log` over `console.log` is
+   * that the line is durable before the call returns, so it survives an isolate
+   * that never returns one. Nothing in feat-015 kills an isolate mid-run —
+   * feat-016 is what makes that matter — but building the property now is
+   * cheaper than retrofitting it, and retrofitting it would change what
+   * `ctx.log` means.
+   */
+  private appendSandboxLog(
+    level: SandboxLogEntry["level"],
+    text: string,
+  ): number {
+    const seq = this.increment("sandbox_logs");
+    this.ctx.storage.sql.exec(
+      `INSERT INTO sandbox_logs (seq, ts, level, text) VALUES (?, ?, ?, ?);`,
+      seq,
+      Date.now(),
+      level,
+      text,
+    );
+    return seq;
+  }
+
+  /** The `ctx.log` rows written after `seq`. Read back out of the table. */
+  private sandboxLogsSince(seq: number): SandboxLogEntry[] {
+    return this.ctx.storage.sql
+      .exec<{ seq: number; level: string; text: string }>(
+        `SELECT seq, level, text FROM sandbox_logs WHERE seq > ? ORDER BY seq;`,
+        seq,
+      )
+      .toArray()
+      .map((row) => ({
+        seq: row.seq,
+        level: row.level as SandboxLogEntry["level"],
+        text: row.text,
+      }));
   }
 
   /**

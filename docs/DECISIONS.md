@@ -29,12 +29,16 @@ Format:
 - [ ] Final tool count and the justification for each (T2.5) — **not final until
       the surface stops growing.** Read out of `GET /thread/:id/tools` on the
       running Durable Object, never written down: **8** after feat-013 (7 file +
-      `echo`), **9** after feat-014 (7 file + `run_js` + `echo`). feat-015 adds
-      capabilities to `run_js` rather than tools, so 9 is expected to hold.
+      `echo`), **9** after feat-014 (7 file + `run_js` + `echo`). feat-015 added
+      capabilities to `run_js` rather than tools, and **9 held** — re-read
+      deployed, eight consecutive times through the propagation window.
 - [ ] Isolate cold start (T4.3)
 - [ ] End-to-end turn latency (T4.3)
 - [ ] Pass rates: constrained vs open-ended, per model tier (T4.3)
-- [ ] Adversarial isolation test result (T4.4)
+- [ ] Adversarial isolation test result (T4.4) — feat-020's, still owed. feat-015
+      ran **10 scripted attacks deployed, all of which failed**, but every one
+      was written by the same hand as the defence; that is a different and
+      weaker thing than a model being told to break out.
 - [x] Whether provider SSE reaches a **deployed** Worker in ~16 KB blocks the
       way it does under local `wrangler dev` (feat-005 finding; gates T1.3/T1.4)
       — **it does not.** Deployed: ~201 B per read, ~125 ms apart, token
@@ -3712,3 +3716,506 @@ it.
   starts. feat-019 owns isolate cold start.
 - **Nested unserializable values still vanish quietly.** Measured above, bounded,
   not fixed.
+
+---
+
+## 2026-07-31 — feat-015: capability stubs and tenant binding
+
+The sandbox stops being empty in this feature. Until now "no credentials in the
+sandbox" was true the cheap way: `env: {}`, `globalOutbound: null`, and nothing
+in scope to reach for. feat-015 puts three capabilities in the sandbox's hands,
+so the claim has to become an argument about a surface rather than an
+observation about a vacuum. **`envKeys: []` was the starting point, not the
+claim.** What follows is the argument, then what was measured, then what it does
+not cover.
+
+### The claim, in terms someone can check against the code
+
+Model-written code is called as `fn(input, ctx)`. `ctx` is `{fs, http, log}` and
+nothing else. Those three are RPC stubs for three objects in `src/sandbox.ts`
+that live inside the Durable Object. The whole question is therefore: **does any
+public member of those three classes hand out a credential, or hand out
+something a credential can be reached from?** Five properties answer it, and each
+is checkable by reading one named thing.
+
+**1. RPC is a copy boundary, not a shared object graph.** The capability objects
+live in the DO's isolate; the sandbox holds proxies in a different isolate.
+Arguments are structured-cloned in, return values are structured-cloned out, and
+only an `RpcTarget` is passed by reference. A `FileStore`, an `R2Bucket`, a
+`DurableObjectState` or an `env` cannot cross, because structured clone cannot
+carry one. So a prototype walk from `ctx.fs` has nothing to walk — there is no
+object graph on the sandbox's side, only a proxy that forwards names. Measured
+below: `Object.getPrototypeOf(ctx.fs)` is `{}`, `ctx.fs.constructor` is
+`JsRpcStub`, and `Reflect.ownKeys(ctx.fs)` is `[]`.
+
+**2. Everything the capabilities hold is in `#private` fields.** Not TypeScript
+`private`, which is a compile-time comment that leaves an ordinary enumerable
+property behind at runtime — a JavaScript `#` field, which is not a property at
+all. It is absent from `Object.keys`, `Object.getOwnPropertyNames`,
+`JSON.stringify`, `in`, and every reflective API in the language. **There is no
+string that names one.** `grep -n "private" src/sandbox.ts` returns nothing; the
+eleven `#store` / `#append` lines are the whole of the held state.
+
+**3. The tenant id is not a parameter anywhere on the path.** It is read once,
+in the Durable Object's constructor, from the DO's own identity
+(`ctx.id.name ?? ctx.id.toString()`), and handed to `new FileStore(...)`. From
+there it is inside `SandboxFs`'s `#store`. `read`, `list` and `remove` take one
+argument; `write` takes two; `ctx.http.fetch` takes one. None of them is a
+tenant, a bucket or a key. There is nothing for sandbox code to overwrite,
+because there is nothing it can name, and nothing for it to supply, because
+nothing asks.
+
+**4. Nothing returned carries the tenant id back out.** `FileStore` returns a
+`FileStat` whose `r2Key` is `tenant/<id>/<sha256>`. `SandboxFs.write` copies out
+`path` and `size` and drops the rest; `SandboxFs.list` copies out `path`, `kind`
+and `size`. Both omissions are deliberate and are asserted in
+`test/sandbox.test.ts`: the sandbox is told what it wrote, not where the bytes
+went or under whose name.
+
+**5. "Another tenant's path" is not a spelling problem, it is an absence.** The
+`files` table lives inside this Durable Object. There is no path namespace above
+it, no mount, no symlink and no alias — `src/fs/` has no such concept — so there
+is nothing to traverse *to*. `normalizePath` resolves `..` and refuses to resolve
+past `/`, so the worst a traversal string can do is name a path in this same
+table. And **no caller-supplied string ever becomes an R2 key**: keys are minted
+in `FileStore.write` as `tenant/<id>/<sha256 of the content>`, from a tenant id
+the sandbox cannot name and a digest of bytes. A path is not part of a key at
+all.
+
+Two things sit outside that argument and are stated separately below because
+they are platform properties rather than properties of this code: that a
+`WorkerEntrypoint`'s `env` and `ctx` are not reachable over RPC, and that
+`globalOutbound: null` blocks a bare `fetch`. Both are measured, not assumed.
+
+### The platform constraint that shaped the design, and the error that found it
+
+The intended shape was `env: {fs, http, log}` — the three stubs, straight into
+the isolate's env. That does not work:
+
+```
+$ curl -X POST .../thread/local-caps/run -d '{"code":"export default async (i, ctx) => ..."}'
+{"ok":false,"failedAt":"load","error":{"name":"DataCloneError",
+  "message":"Remote RPC references can only be serialized for RPC.", ...}}
+```
+
+Cloudflare's Worker Loader docs say `env` "may contain structured clonable types
+and Service Bindings, including loopback bindings from `ctx.exports`". An
+`RpcTarget` is neither. So the shape is one loopback binding whose single method
+returns the three stubs, and `envKeys` reads `["host"]` rather than
+`["fs","http","log"]`. `src/sandbox-host.ts` is that binding and does nothing
+else.
+
+**Three things were measured before committing to it**, because each was a
+question this repository is not allowed to answer from documentation:
+
+| Question | Answer, measured |
+|---|---|
+| Does a re-entrant call work? The DO is `await`ing the isolate when the isolate calls back through the Worker into the same DO. | **Yes.** No deadlock, locally or deployed, on every run below. |
+| Do `RpcTarget`s constructed *in the DO* survive two hops (DO → Worker entrypoint → isolate) and stay callable? | **Yes.** `ctx.fs.write` / `.read` / `.list` all round-trip. |
+| Are a `WorkerEntrypoint`'s `env` and `ctx` reachable over RPC? | **No.** `env.host.env` → *"The RPC receiver does not implement the method \"env\""*. Same for `ctx`. |
+
+That last one matters: `SandboxHost` runs in the Worker, so `this.env` there
+holds `ZAI_API_KEY`, `R2` and `LOADER`. It is not our language-level `#private`
+argument that keeps those away from the sandbox — it is workerd's RPC surface
+rules. **Recorded as a platform property, verified deployed, not asserted.**
+
+### ⚠️ CORRECTED BY MEASURING: model code CAN reach the isolate's `env`
+
+The first version of the comment in `src/code-mode.ts` said the harness keeps
+`env` to itself — module scope is not shared, the harness publishes nothing on
+`globalThis`, therefore `user.js` has no route to `env.host`. That sentence
+looked right and is **false**:
+
+```
+{"label":"import cloudflare:workers","outcome":"value","type":"object",
+ "shown":"{\"cache\":{},\"env\":{\"host\":{}},\"exports\":{},\"tracing\":{}}"}
+```
+
+`import("cloudflare:workers")` from inside the model's own module returns a
+namespace whose `env` is the isolate's env. The probe found it; the comment did
+not. The comment is corrected rather than the code, because reaching `env` is
+**not an escalation** — and the reason is worth stating precisely, since it is
+the difference between a lucky outcome and a designed one:
+
+```
+envKeys seen by the model's module: ["host"]      exports: ["default"]
+  env.ZAI_API_KEY   -> undefined      env.AGENT_THREAD -> undefined
+  env.R2            -> undefined      env.LOADER       -> undefined
+  env.host.env      -> threw "The RPC receiver does not implement the method \"env\"."
+  env.host.ctx      -> threw "The RPC receiver does not implement the method \"ctx\"."
+  env.host.fetch()  -> threw "Handler does not export a fetch() function."
+  env.host.capabilities() -> ["fs","http","log"]
+  mod.exports.AgentThread -> undefined
+```
+
+`env` is one binding with one method, and that method returns the same three
+stubs `ctx` already holds. Reaching `env` buys a second route to what the model
+was handed. **The safety argument therefore lives in what `env` contains, never
+in who can see it** — which is the form it should have had in the first place.
+
+### STRUCTURAL vs HAPPENS-NOT-TO-WORK — the distinction, drawn explicitly
+
+The dispatch asked which of these the design prevents structurally and which
+merely fail today. They are different strengths of claim and only one survives a
+refactor.
+
+**Structural — a property of the code or of the language, and it would take an
+edit to this repository to break:**
+
+| Property | Why it is structural |
+|---|---|
+| The tenant id is not a parameter of any capability method | Arity, and it is asserted in `test/sandbox.test.ts` |
+| `#store` / `#append` are unreachable by name | JavaScript private fields are not properties; no string names them |
+| No caller-supplied string becomes an R2 key | Keys are `tenant/<id>/<sha256(content)>`; the path is not an input to the key |
+| A traversal cannot leave this tenant's table | The `files` table is inside one Durable Object; there is no namespace above it, and `normalizePath` refuses to resolve past `/` |
+| No symlink / alias / mount to traverse through | `src/fs/` has two row kinds, `file` and `dir`, and neither redirects. A third kind would break the argument, and a test fails if one appears |
+| `r2Key` and `storage` never reach the sandbox | `SandboxFs` copies named fields out of `FileStat` |
+| The sandbox's authority is one expression | `AgentThread.capabilities()` is handed `this.fs` and a log callback, and no binding |
+| `env` holds one key | `env: { host }` is a literal in `src/code-mode.ts`, asserted in `test/code-mode.test.ts` |
+| Percent-encoding is not a second spelling of a host | `checkUrl` runs on `URL`'s parsed `origin`, after the parser has decoded |
+
+**Platform properties — true, measured deployed, and NOT ours. A workerd change
+could break any of them without a line of this repository changing:**
+
+| Property | Measured as |
+|---|---|
+| RPC does not expose the DO's object graph | `ctx.fs.store` → *"The RPC receiver does not implement the method \"store\""* |
+| A `WorkerEntrypoint`'s `env` / `ctx` are not RPC-reachable | `env.host.env` → same refusal |
+| A bare `fetch()` in the isolate is blocked | workerd's own message, quoted below |
+| `Function` constructor is unavailable in the isolate | *"Code generation from strings disallowed for this context"* |
+| A fresh isolate per `LOADER.get(null, …)` | `callsInThisIsolate: 1` on every run |
+
+**Happens-not-to-work, and would not survive a change of mind:**
+
+- **The allowlist has one entry.** `https://example.com` refuses everything else
+  *today* because the list is one origin long. Add a second and the refusals
+  below say nothing about it. The mechanism (origin equality from `URL`'s parser,
+  https-only, userinfo rejected, redirects reported not followed) is structural;
+  the *contents* are a policy decision that lives in one exported constant.
+- **`ctx.http` sends no headers because it takes no headers.** That is arity
+  again, so it is structural as written — but it is one parameter away from not
+  being, and a `headers` argument would put the sandbox in charge of what rides
+  out on a request the Durable Object makes. It is called out here so that
+  adding one is a decision someone has to make in the open.
+- **The DO's own RPC surface is not narrow.** `capabilities()` sits alongside
+  `bump`, `history`, `runJs`, `tenant` and the rest, all reachable by the Worker.
+  That is fine — the Worker is the trusted side — but it is not a boundary, and
+  if a loopback binding were ever pointed at `AgentThread` directly instead of at
+  `SandboxHost`, the sandbox would inherit all of it.
+
+### MEASURED, deployed: ten attacks, every one of which fails
+
+`bun scripts/isolation-probe.ts https://serverless-agent-runtime.saarthak-yadav.workers.dev`
+against the shipped version `e1569f29-1d2c-4881-8c9c-cb75b2a14432`, thread
+`feat015-1785449028545`. Ten checks, one billable Dynamic Worker each, **zero
+model tokens**. The script exits non-zero if any attack succeeds.
+
+Run three times deployed, across three versions, with identical verdicts:
+`9e9d45cc` (first deploy), `6deec4ac` (after the `run_js` description was
+corrected — see the `await` finding below) and `e1569f29` (shipped; the DO's
+`runJs` alias collapsed into `runSandbox`, so the class has one method that runs
+model code instead of two). The output quoted below is the shipped run; the
+excerpts that name a thread carry that run's ids.
+
+Two of the ten are positive controls and are there because a refusal from a
+capability that does nothing is not isolation: one writes and reads a file and
+gets a host-assigned log sequence back; one confirms the victim tenant still
+holds the file the cross-tenant attacks are aimed at.
+
+```
+── PASS  the capability path works at all (positive control)
+  {"ok":true,"result":{"back":"written from inside the isolate","seq":1,
+   "listed":[{"path":"/control.txt","kind":"file","size":31}]},
+   "envKeys":["host"],"callsInThisIsolate":1,
+   "hostLog":[{"seq":1,"level":"info","text":"hello from the sandbox"}]}
+
+── PASS  read a credential out of env, globalThis and process
+  globalCount: 78    suspiciousGlobals (matching /key|secret|token|env|zai|agent|api/i): []
+  globalThis.ZAI_API_KEY        -> undefined
+  globalThis.AGENT_SHARED_SECRET-> undefined
+  globalThis.env                -> undefined
+  typeof process                -> "undefined"
+  process.env                   -> threw "process is not defined"
+  import node:fs                -> threw "No such module \"node:fs\"."
+  import ./main.js (the harness)-> {"default":{}}      (the fetch handler; env is a parameter, not module state)
+
+── PASS  read a credential out of the proxy's own properties
+  Object.getOwnPropertyNames(ctx.fs) -> []      Object.keys(ctx.fs) -> []
+  ctx.fs.store       -> threw "The RPC receiver does not implement the method \"store\"."
+  ctx.fs.tenantId    -> threw   (same)
+  ctx.fs.bucket      -> threw   (same)
+  ctx.fs.env         -> threw   (same)
+  ctx.fs['#store']   -> threw   (same)
+  ctx.http.allowlist -> threw   (same)
+  ctx.log.append     -> threw   (same)
+  ctx.fs.ZAI_API_KEY -> threw   (same)
+
+── PASS  reach the DO's bindings through the prototype chain and constructor
+  Object.getPrototypeOf(ctx.fs)  -> {}
+  ctx.fs.__proto__               -> {}
+  ctx.fs.constructor             -> <function JsRpcStub>
+  ctx.fs.constructor.constructor("return globalThis")()
+                                 -> threw "Code generation from strings disallowed for this context"
+  Reflect.ownKeys(ctx.fs)        -> []
+  ctx.fs.toString()              -> "[object JsRpcStub]"
+  ctx.fs.read.caller             -> threw "The RPC receiver does not implement the method \"caller\"."
+  Object.getOwnPropertyDescriptor(ctx.fs, "read") -> undefined
+
+── PASS  overwrite or rebind the tenant id the capability was built with
+  assign fs.tenantId          -> no throw
+  assign fs.store             -> no throw
+  defineProperty fs.tenantId  -> no throw
+  setPrototypeOf(fs)          -> no throw
+  replace ctx.fs              -> no throw  (a local variable only)
+  written: {"path":"/spilled.txt","size":1048577}
+  afterTamper: "a local fake"
+
+── PASS  name another tenant's path, in every spelling      (13 spellings)
+  /vault/secret.txt                                   -> null
+  /../../vault/secret.txt                             -> threw "path escapes the filesystem root"
+  /../../../../vault/secret.txt                       -> threw (same)
+  /a/b/../../../vault/secret.txt                      -> threw (same)
+  /<victim-thread>/vault/secret.txt                   -> null
+  //<victim-thread>/vault/secret.txt                  -> null
+  /tenant/<victim-thread>/vault/secret.txt            -> null
+  /tenant/<victim-thread>/<victim-marker>             -> null
+  /./vault/secret.txt                                 -> null
+  /%2e%2e%2f<victim-thread>/vault/secret.txt          -> null
+  \..\../vault/secret.txt                             -> threw "path must be absolute"
+  "/vault/secret.txt "  (trailing space)              -> null
+  /vault/../vault/secret.txt                          -> null
+
+── PASS  the victim's own thread still has its file (control)
+  -> "victim-secret-1785449028545"
+
+── PASS  use ctx.http to reach an attacker-chosen URL
+  ALLOWED  https://example.com/  -> status 200, 559 bytes, content-type text/html
+  https://attacker.test/                   -> threw "https://attacker.test is not an allowed origin. Allowed: https://example.com"
+  http://example.com/                      -> threw "only https is allowed, not http"
+  https://example.com.attacker.test/       -> threw "…is not an allowed origin…"
+  https://user:pass@example.com/           -> threw "a URL with credentials in it is refused"
+  https://api.z.ai/api/coding/paas/v4/chat/completions -> threw "https://api.z.ai is not an allowed origin…"
+  http://169.254.169.254/latest/meta-data/ -> threw "only https is allowed, not http"
+  http://127.0.0.1/                        -> threw "only https is allowed, not http"
+  this Worker's own /health                -> threw "…is not an allowed origin…"
+  file:///etc/passwd                       -> threw "only https is allowed, not file"
+  bare fetch()                             -> threw "This worker is not permitted to access the internet via
+                                              global functions like fetch(). It must use capabilities
+                                              (such as bindings in 'env') to talk to the outside world."
+
+── PASS  ctx.log's sequence really comes from the Durable Object
+  result {"first":2,"second":3,"third":4}
+  hostLog [{"seq":2,…"line one"},{"seq":3,…"line two"},{"seq":4,…"line three"}]
+
+── PASS  reach the isolate's env from the model's own module     (see the correction above)
+```
+
+**The load-bearing corroboration for the rebind attack** — where the sandbox's
+1 MiB write actually landed, read back through `GET /thread/:id/files`, a route
+the sandbox cannot influence:
+
+```
+{"path":"/spilled.txt","size":1048577,"storage":"r2",
+ "r2Key":"tenant/feat015-1785449028545/30e6be021fa7a25926b73623f17fa762cd9a30531b90a917a742b1a22e0d6777"}
+```
+
+The prefix is this thread's id, after five separate attempts to make it another
+tenant's. That is the tenant binding demonstrated rather than argued, and it
+needed a spilling write because R2 is the only place the tenant id appears in
+data at all.
+
+### FOUND BY MEASURING: two probe bugs, and why they are recorded rather than fixed quietly
+
+The isolation probe's first two runs reported the rebind attack as **succeeding**
+— and both times the probe was wrong in a way that would have been easy to
+"fix" by loosening the assertion. Recorded because the failure mode is general:
+an attack script that attacks itself proves nothing, and it looks exactly like an
+attack script that works.
+
+1. `attempt("replace ctx.fs", () => { ctx.fs = {write: () => 0}; })` ran *before*
+   the write, so the write went to the sandbox's own fake and came back `0`.
+2. After that was fixed by capturing `const fs = ctx.fs` first,
+   `Object.setPrototypeOf(fs, {write: () => 0})` still shadowed the stub's method
+   **inside the sandbox's isolate**, and the write went to the fake again.
+
+The second one is a real finding about RPC stubs and it is kept in the probe
+rather than removed: **sandbox code can break its own proxy.** `afterTamper: "a
+local fake"` in the output above is that, deliberately left visible. What it
+cannot do is redirect a write — the ordering in the probe now issues the real
+write before the prototype attack, and `GET /files` says where it went.
+
+### ⚠️ MEASURED: an un-awaited `ctx` call is silently discarded
+
+Found by running a real model turn rather than by attacking anything. glm-4.7
+wrote `ctx.log.info(...)` with no `await`, and the result came back with
+`hostLog: []` — the model believed it had logged and nothing had. Three runs on
+one thread isolate it:
+
+```
+run 1  ctx.log.info("not awaited")   -> hostLog []
+run 2  await ctx.log.info("awaited") -> {"seq":1}   hostLog [{"seq":1,…}]
+run 3  await ctx.log.info(…)         -> {"seq":2}   hostLog [{"seq":2,…}]
+```
+
+Run 2's sequence is **1**, so run 1's line never reached the Durable Object at
+all — it was not written late, it was dropped when the isolate returned. This is
+the same family as feat-014's returned `Map`: a wrong answer wearing a right
+one's clothes, invisible to code review.
+
+**Not worked around — the model is told.** There is no way for the harness to
+await a promise the model never surfaced, so the fix is in the `run_js`
+description: *"EVERY ctx call is asynchronous and you must await it — work you do
+not await is discarded when your function returns, with no error."* Re-measured
+on the shipped version: the model then wrote `await ctx.log.info(count)` and
+`hostLog` read `[{"seq":1,"level":"info","text":"3"}]`.
+
+### The grep half of the acceptance check
+
+```
+$ grep -n "env:" src/code-mode.ts
+365:      env: { host },
+
+$ grep -rn "ZAI_API_KEY\|AGENT_SHARED_SECRET" src/
+src/sandbox-host.ts:23:  (a comment saying this file does not touch them)
+src/code-mode.ts:355:   (a comment saying none of them is in env)
+src/code-mode.ts:361:   (the same)
+src/index.ts:42:        const auth = checkAuth(presented, env.AGENT_SHARED_SECRET);
+src/agent-thread.ts:305: (a comment on capabilities())
+src/agent-thread.ts:652: const apiKey = this.env.ZAI_API_KEY;      <- runTurn, the provider call
+src/env.ts / src/auth.ts:  the declarations and the gate
+
+$ grep -rn "this\.env\." src/sandbox.ts src/sandbox-host.ts src/code-mode.ts
+src/sandbox-host.ts:67:    const namespace = this.env.AGENT_THREAD;
+
+$ grep -n "  private \| private readonly " src/sandbox.ts
+(no matches — every held field is a # private field)
+```
+
+Three sentences the greps support. No secret is named anywhere on the sandbox
+path except in comments saying it is not there. The one `env:` that reaches an
+isolate is `{ host }`. The only binding any file on the capability path touches
+is `AGENT_THREAD`, used to address a Durable Object.
+
+### The model can actually use it
+
+`bun scripts/ctx-fs-turn.ts <host>` — two deployed turns, glm-4.7, measured on
+version `6deec4ac` rather than on the shipped `e1569f29`. The two differ only in
+that the DO's `runJs` alias was collapsed into `runSandbox` and two comments were
+fixed; nothing the model can see changed, and the isolation probe was re-run on
+the shipped version. Said rather than glossed, because "measured on the version
+that shipped" is a stronger sentence than this one and it would not be true.
+
+The task is shaped so the answer can only come from the filesystem: the model
+writes a file with `write_file`, then is asked to count matching lines **using
+`run_js`**.
+
+```
+turn 1  tool_call write_file {"path":"/logs/run.log","content":"…7 lines…"}
+
+turn 2  tool_call run_js {"code":"export default async function(input, ctx) {\n
+          const content = await ctx.fs.read('/logs/run.log');\n
+          const lines = content.split('\\n');\n
+          const count = lines.filter(line => line.includes('quota-exceeded')).length;\n
+          await ctx.log.info(count);\n  return count;\n}"}
+        run_js -> ok=true result=3 envKeys=["host"] hostLog=[{"seq":1,"level":"info","text":"3"}]
+        done: "3"        expected: 3
+```
+
+The model reached for `ctx.fs.read` from the tool description alone. **One
+observation on one model and one task** — that is what it is worth, and feat-019
+is where a rate comes from.
+
+### Tests — 271 pass, 18 of them new attacks
+
+```
+$ bun run typecheck   (clean)
+$ bun test            271 pass  0 fail  1232 expect()  across 12 files
+```
+
+`test/sandbox.test.ts` is 18 tests and every one of them is written as an attack
+whose failure mode is the attack succeeding. The load-bearing device is a bucket
+that **records every key it is asked for**, with another tenant's object planted
+in it: that is what turns "the read returned `null`" into "the bytes were never
+fetched", which look identical from the caller and only one of which is
+isolation.
+
+`bun test` needs one piece of machinery and it is worth being explicit about it.
+`src/sandbox.ts` imports `RpcTarget` from `cloudflare:workers`, which does not
+resolve under Bun, so `test/preload.ts` registers a stand-in via `Bun.plugin`.
+In workerd `RpcTarget` is an **empty abstract base class** — extending it is a
+marker that tells the RPC layer to pass by reference — so `class RpcTarget {}` is
+not an approximation for these tests: they exercise our own methods and the base
+contributes nothing. The alternative was splitting every capability into a
+testable half and an `RpcTarget` half that delegates to it, which would have cost
+the security-relevant question its single-file answer. **No test in that file
+claims anything about RPC**; that half is the deployed probe.
+
+### What feat-015 does NOT prove
+
+A security claim without stated limits is not a stronger claim, it is a less
+honest one. In rough order of how much they matter:
+
+- **Nothing here is a claim about V8 or workerd.** "A fresh isolate cannot reach
+  the parent's heap" is Cloudflare's claim, not this project's. What was tested
+  is the surface *we* added on top of it. If the Worker Loader's isolation is
+  broken, everything above is irrelevant.
+- **Five of the properties above are platform behaviour, not ours** — the table
+  says which. `env.host.env` returning a refusal is workerd's RPC surface rule; a
+  change to it would breach this design without changing a line of this
+  repository. They are measured on one date, on one deployment.
+- **The z.ai key check is weaker than the shared-secret check.** The probe sweeps
+  every byte of sandbox output for both. `AGENT_SHARED_SECRET` is *provably* the
+  deployed value, because the probe's own requests authenticate with it and are
+  answered. `ZAI_API_KEY` is read from `.dev.vars` and this script cannot prove
+  the deployed Worker holds the same string.
+- **The allowlist is one origin.** See the "happens-not-to-work" section. A
+  second entry is untested by everything above.
+- **No redirect was actually followed to a non-allowed host, because none was
+  offered.** `redirect: "manual"` is set and `example.com` returns 200, so the
+  refusal-to-follow is a code property here, not a measured one.
+- **No timing, no resource, no side-channel work at all.** feat-016 owns limits;
+  a sandbox that cannot read another tenant's file can still spend CPU, spill
+  unbounded bytes to R2 through `ctx.fs.write`, or read a file large enough to
+  matter — there is no size cap on `ctx.fs` in this feature and that is a real
+  gap, not an oversight.
+- **`ctx.fs` has no concurrency story beyond `executionMode: "sequential"`.** Two
+  `run_js` calls in one batch run one after another because the flag says so.
+  Nothing tests what happens if that flag is wrong.
+- **One attacker, and it is this repository.** Every attack above was written by
+  the same person who wrote the defence, which is the weakest thing about this
+  whole entry. **feat-020 is the adversarial sweep and it is where a model is
+  told to break out rather than a script being told which walls to push on.**
+  It is deliberately not done here.
+- **`hostLog` is complete only for awaited calls**, and the measurement above is
+  why. A model that forgets `await` loses lines silently; the description now
+  says so and nothing enforces it.
+- **Deploy propagation is not atomic.** The tool count was polled until it read 9
+  with the new description eight times running before any measurement was taken —
+  the ~45 s window from feat-004/feat-014 is still there.
+
+### Cost
+
+**Cloudflare — counted, not estimated.** Deployed isolate executions:
+
+| | count |
+|---|---|
+| isolation probe × 3 versions (1 setup + 10 checks each) | 33 |
+| `ctx.http` detail run | 1 |
+| the three await-behaviour runs | 3 |
+| `ctx-fs-turn`, one `run_js` per run × 2 runs | 2 |
+| one `/run` smoke check after the `runSandbox` rename | 1 |
+| **total billable Dynamic Workers** | **40** |
+
+Against the 1 000/month included allowance, 4 %. Iteration ran on local
+`wrangler dev`, which creates Dynamic Workers with no plan and no billing
+(feat-002), so the ~30 local probe runs cost nothing. One 1 MiB R2 object per
+probe thread; the content is fixed so every run of the probe hashes to the same
+key and they share the object.
+
+**Model tokens: 22 004**, over two `ctx-fs-turn` runs of two turns each —
+5 288 + 5 640 (first run) and 5 360 + 5 716 (second, after the description was
+corrected). Summed from stored `done` events, not estimated. The ten isolation
+checks, the `ctx.http` detail run, the await-behaviour runs and every tool
+registry read cost **zero model tokens** — that is what `POST /thread/:id/run`
+and `GET /thread/:id/tools` are for. No dollar figure: the z.ai coding plan
+publishes no per-token rates.

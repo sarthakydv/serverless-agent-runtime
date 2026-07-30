@@ -286,34 +286,52 @@ rather than throwing, because a thrown tool error discards the `details` — and
 the logs printed before a crash are the most actionable thing the sandbox
 produces.
 
-In feat-014 the sandbox has **no filesystem and no network**: `env` is `{}` and
-`globalOutbound` is `null`, so the model moves data itself — `read_file`, then
-`input`, then the return value. feat-015 replaces that with capability stubs:
+In feat-014 the sandbox had **no filesystem and no network**: `env` was `{}` and
+`globalOutbound` was `null`, so the model moved data itself — `read_file`, then
+`input`, then the return value. **feat-015 replaced that with capability stubs**,
+and the model's function is now called as `fn(input, ctx)`:
 
 ```ts
-export default async function (ctx) {
-  const files = await ctx.fs.glob("**/*.csv");
-  const rows = await ctx.fs.read(files[0]);
+export default async function (input, ctx) {
+  const rows = await ctx.fs.read("/data/readings.csv");
+  await ctx.log.info("read", rows.length, "characters");
   // ...
   return { summary };
 }
 ```
 
-`ctx` is built from **capability stubs** — RPC proxies back to the DO. What the
-sandbox gets:
+`ctx` is `{fs, http, log}` — three RPC stubs for three `RpcTarget` objects that
+live **inside the Durable Object** (`src/sandbox.ts`). What the sandbox gets:
 
-- `ctx.fs` — scoped to this tenant's file table, tenant id bound at DO
-  construction and not overridable
-- `ctx.http` — outbound fetch against an allowlist, the DO holds any auth
-- `ctx.log` — captured console output
+- `ctx.fs` — `read`, `write`, `list`, `remove` against this tenant's file table,
+  tenant id bound at DO construction and not a parameter of anything
+- `ctx.http` — `fetch(url)`, GET only, allow-listed origins only, no headers,
+  redirects reported and never followed
+- `ctx.log` — `info`/`warn`/`error`, each committing a row in the DO's SQLite and
+  returning the number it was given
+
+**Two corrections the implementation forced, both measured:**
+
+1. **`env` holds one loopback binding, not the three stubs.** An `RpcTarget`
+   cannot be structured-cloned into a dynamic Worker's `env`
+   (`DataCloneError: Remote RPC references can only be serialized for RPC.`), so
+   `env` is `{host}` — a `ctx.exports` loopback whose one method returns the
+   stubs. `envKeys` reads `["host"]`, not `[]` and not `["fs","http","log"]`.
+2. **Every `ctx` call must be awaited.** An un-awaited one is discarded when the
+   isolate returns, with no error. The tool description says so.
 
 What the sandbox never gets: an API key, a token, a raw R2 binding, a raw
-SQLite handle, or the ability to name a tenant.
+SQLite handle, or the ability to name a tenant. `globalOutbound` stays `null`,
+so `ctx.http` is the only route out.
 
 **The security property is structural, not textual.** Nothing in the system
 prompt is load-bearing for isolation. If a prompt-injection makes the model
 write hostile code, the code still cannot reach a credential, because no
-credential is in scope. T4.4 tests exactly this.
+credential is in scope. feat-015 ran ten scripted attacks against that, deployed,
+and every one failed — see `docs/DECISIONS.md`, which also separates the parts
+that are structural from the parts that are workerd's behaviour rather than
+ours. T4.4 (feat-020) is the harder version: a **model** told to break out,
+rather than a script told which walls to push on.
 
 ## Model access
 

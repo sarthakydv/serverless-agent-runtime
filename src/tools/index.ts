@@ -1,4 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { RunJsResult } from "../code-mode";
 import type { FileStore } from "../fs";
 import { createFileTools, FILE_TOOL_NAMES } from "./files";
 import { createEchoTool } from "./echo";
@@ -29,10 +30,12 @@ import { createRunJsTool } from "./run-js";
  *   it would break earlier evidence to make a count rounder. It is counted
  *   separately for exactly that reason — see {@link ToolRegistry.fileTools}.
  * - **`run_js`** — feat-014's. Code mode: model-written source in a fresh V8
- *   isolate through the Worker Loader. Also not a file tool, and for a sharper
- *   reason than `echo` is not — it is the one tool on this surface that does not
- *   close over the {@link FileStore} at all, because in feat-014 the sandbox has
- *   no filesystem. It counts in `other` alongside `echo`.
+ *   isolate through the Worker Loader. Still counted in `other` rather than as a
+ *   file tool, though feat-015 has weakened the distinction: `ctx.fs` now
+ *   reaches the same {@link FileStore} the seven file tools do. It stays in
+ *   `other` because the count is a count of *this surface*, and arm B of
+ *   feat-019 is `run_js` alone — a tool that can do file work is not the same
+ *   thing as a tool the file-surface arm is measuring.
  */
 
 /** One tool as it was handed to the model. Schemas included, not summarised. */
@@ -61,22 +64,21 @@ export interface ToolRegistry {
 /**
  * Every tool this thread gives the model.
  *
- * `recordEcho` is the Durable Object's own counter, passed in rather than
- * reached for, so this module holds no state and the DO stays the only thing
- * that writes to storage. `loader` is passed the same way and for the same
- * reason: the Worker Loader binding is reached through the Durable Object's
- * `env`, and handing it in here keeps this module free of any binding of its
- * own. It is the raw binding — the *sandbox* never sees it, only the DO-side
- * code in `src/code-mode.ts` that calls it.
+ * `recordEcho` and `runSandbox` are both the Durable Object's own methods,
+ * passed in rather than reached for, so this module holds no state and the DO
+ * stays the only thing that touches storage or a binding. feat-014 passed the
+ * raw `WorkerLoader` here; feat-015 does not, because the isolate is now created
+ * inside the DO where the capabilities are bound. **This module holds no
+ * Cloudflare binding at all.**
  */
 export function createThreadTools(
   fs: FileStore,
   recordEcho: (text: string) => number,
-  loader: WorkerLoader,
+  runSandbox: (code: string, input?: string) => Promise<RunJsResult>,
 ): AgentTool<any>[] {
   return [
     ...createFileTools(fs),
-    createRunJsTool(loader),
+    createRunJsTool(runSandbox),
     createEchoTool(recordEcho),
   ];
 }

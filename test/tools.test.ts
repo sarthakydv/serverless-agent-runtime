@@ -81,24 +81,20 @@ function bucket(): FsBucket & { store: Map<string, Uint8Array> } {
 }
 
 /**
- * A Worker Loader that refuses to be used.
+ * A sandbox that refuses to be used.
  *
  * The registry tests below only ask what `run_js` *is* — its name, its schema,
- * its execution mode — and never call it, so a loader that throws is the honest
- * stand-in: if one of them ever starts executing code, this fails loudly instead
- * of quietly asserting against a mock. `test/code-mode.test.ts` has the loader
- * that answers, and the deployed `/run` route has the one that is real.
+ * its execution mode — and never call it, so a run function that throws is the
+ * honest stand-in: if one of them ever starts executing code, this fails loudly
+ * instead of quietly asserting against a mock. `test/code-mode.test.ts` has the
+ * one that answers, and the deployed `/run` route has the one that is real.
+ *
+ * It is a *function* rather than feat-014's fake `WorkerLoader` because this
+ * layer no longer receives a Cloudflare binding — see `src/tools/index.ts`.
  */
-function unusedLoader(): WorkerLoader {
-  return {
-    get() {
-      throw new Error("the loader was not supposed to be used by this test");
-    },
-    load() {
-      throw new Error("the loader was not supposed to be used by this test");
-    },
-  } as unknown as WorkerLoader;
-}
+const unusedSandbox = async (): Promise<never> => {
+  throw new Error("the sandbox was not supposed to be used by this test");
+};
 
 let fs: FileStore;
 let tools: AgentTool<any>[];
@@ -157,7 +153,7 @@ describe("the surface itself — what the model is handed", () => {
   });
 
   test("the thread's registry counts the file tools apart from the rest", () => {
-    const registry = describeTools(createThreadTools(fs, () => 1, unusedLoader()));
+    const registry = describeTools(createThreadTools(fs, () => 1, unusedSandbox));
 
     // The number T2.5 asks for, and the reason it is more than one number:
     // `echo` is feat-005's diagnostic and `run_js` is feat-014's sandbox.
@@ -176,7 +172,7 @@ describe("the surface itself — what the model is handed", () => {
   });
 
   test("every tool and every parameter carries a description", () => {
-    for (const tool of describeTools(createThreadTools(fs, () => 1, unusedLoader())).tools) {
+    for (const tool of describeTools(createThreadTools(fs, () => 1, unusedSandbox)).tools) {
       expect(tool.description.length).toBeGreaterThan(40);
       const schema = tool.parameters as {
         properties: Record<string, { description?: string }>;
@@ -199,13 +195,13 @@ describe("the surface itself — what the model is handed", () => {
     }
   });
 
-  test("run_js executes sequentially too, and that is a choice", () => {
-    // `run_js` is the one tool where sequential is not forced by a shared
-    // resource: in feat-014 the sandbox has no filesystem, so two isolates
-    // could safely run at once. It is declared sequential anyway — see
-    // src/tools/run-js.ts for the three reasons — and this test exists so that
-    // relaxing it later is a deliberate edit rather than a quiet drift.
-    const thread = createThreadTools(fs, () => 1, unusedLoader());
+  test("run_js executes sequentially too, and feat-015 made that load-bearing", () => {
+    // In feat-014 this was a forward-looking choice: the sandbox had no
+    // filesystem, so two isolates could safely have run at once. feat-015's
+    // `ctx.fs` reaches the same FileStore the file tools write to, so it is now
+    // the same shared-resource argument the seven of them make. This test
+    // exists so that relaxing it later is a deliberate edit, not a quiet drift.
+    const thread = createThreadTools(fs, () => 1, unusedSandbox);
     const runJs = thread.find((tool) => tool.name === "run_js");
     expect(runJs?.executionMode).toBe("sequential");
 
@@ -228,7 +224,7 @@ describe("the surface itself — what the model is handed", () => {
     // parameter like this ever appears, the model can name something the Durable
     // Object's constructor was supposed to be the only one to name.
     const forbidden = ["tenant", "bucket", "r2", "key", "secret", "storage"];
-    for (const tool of describeTools(createThreadTools(fs, () => 1, unusedLoader())).tools) {
+    for (const tool of describeTools(createThreadTools(fs, () => 1, unusedSandbox)).tools) {
       for (const parameter of tool.parameterNames) {
         for (const word of forbidden) {
           expect(parameter.toLowerCase()).not.toContain(word);

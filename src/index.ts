@@ -3,6 +3,10 @@ import type { Env } from "./env";
 import { parseRoute } from "./routes";
 
 export { AgentThread } from "./agent-thread";
+// feat-015. Exported at the top level because that is what makes it reachable
+// as `ctx.exports.SandboxHost` — the loopback binding the Durable Object hands
+// the sandbox. It is never routed to over HTTP; see src/sandbox-host.ts.
+export { SandboxHost } from "./sandbox-host";
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body, null, 2) + "\n", {
@@ -139,7 +143,7 @@ export default {
           }
           return json({
             thread: route.threadId,
-            run: await stub.runJs(code, input),
+            run: await stub.runSandbox(code, input),
           });
         }
 
