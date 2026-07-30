@@ -4,11 +4,6 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import { runSpike, type SpikeResult } from "./isolate";
 import { resolveModel } from "./model";
-import {
-  probeSse,
-  type SseProbeOptions,
-  type SseProbeResult,
-} from "./probe";
 import { streamFn } from "./stream";
 import { createEchoTool } from "./tools/echo";
 import { encodeWireEvent, type WireEvent } from "./wire";
@@ -71,17 +66,6 @@ export class AgentThread extends DurableObject<Env> {
    */
   spike(): Promise<SpikeResult> {
     return runSpike(this.env.LOADER);
-  }
-
-  /**
-   * TEMPORARY — see `src/probe.ts`. Re-takes the feat-005 SSE-granularity
-   * measurement from inside the DO, which is where the agent loop's provider
-   * fetch actually happens. Removed once the number is recorded.
-   */
-  probeSse(
-    options: Omit<SseProbeOptions, "where">,
-  ): Promise<SseProbeResult> {
-    return probeSse({ ...options, where: "durable-object" });
   }
 
   /**
