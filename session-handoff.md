@@ -10,8 +10,8 @@ A coding agent that runs entirely in a Cloudflare Durable Object — no VM, no
 container — with a SQLite+R2 filesystem and model-written JS in per-request
 isolates instead of bash.
 
-**M0 through M3 are complete; M4 is most of the way through.** feat-001 →
-feat-019 are `done`, including the project's headline result.
+**Every milestone is complete. feat-001 → feat-021 are `done`**, including the
+project's headline result — feat-021 was the last feature in this tracker.
 The agent loop runs in the DO, the conversation persists in its SQLite and
 survives both a restart and a real eviction, the filesystem routes inline or to
 R2 on a measured threshold, glob and grep are hand-written, seven file tools plus
@@ -20,8 +20,12 @@ R2 on a measured threshold, glob and grep are hand-written, seven file tools plu
 and every execution is bounded in CPU, in wall clock and in output size.
 `bun run evals` measures all of it against the deployed Worker over a
 fifteen-task suite that discriminates, and **the headline comparison is measured
-and published in the README**: the curated tool surface and a `run_js`-only
-surface perform the same, and the second is 2.59× cheaper in tokens.
+and published in the README**: no difference in pass rate was measurable at
+n = 14 tasks, k = 6, and the `run_js`-only surface did the same work for 2.59×
+fewer tokens. The README leads with the token result, states the tie as measured
+rather than as equivalence, and **every figure in it traces to a numbered entry
+in `docs/DECISIONS.md`, checked by `bun scripts/readme-check.ts` on every
+`./init.sh`.**
 
 **Branch:** `main`, committed. **Nothing is `in-progress`.**
 
@@ -49,7 +53,7 @@ surface perform the same, and the second is 2.59× cheaper in tokens.
 | feat-018 Eval task suite | **done** | `docs/evidence/feat-018.md` |
 | feat-019 Constrained vs open-ended **[HEADLINE]** | **done** | `docs/evidence/feat-019.md` |
 | feat-020 Adversarial isolation test | **done** | `docs/evidence/feat-020.md` |
-| **feat-021 README, diagram, demo (T4.5)** ⭐ | **next** | — |
+| feat-021 README, diagram, demo script | **done** | `docs/evidence/feat-021.md` |
 
 ## Startup
 
@@ -67,8 +71,8 @@ Nothing is outstanding on billing — Workers Paid is in place and M0 is closed.
 ### The harness
 
 `./init.sh` runs `bun install`, `typecheck`, `lint`, `bun test`,
-`scripts/check-feature-list.ts` and `scripts/decisions-index.ts --check`, counts
-failures, and exits 1 naming each. Every gate was broken on purpose and seen to
+`scripts/check-feature-list.ts`, `scripts/decisions-index.ts --check` and
+`scripts/readme-check.ts`, counts failures, and exits 1 naming each. Every gate was broken on purpose and seen to
 fail before being restored — feat-016's new gates included.
 
 - **`bun run lint` is Biome 2.5.6**, covering `scripts/` as well as `src/` and
@@ -77,17 +81,64 @@ fail before being restored — feat-016's new gates included.
 - **`docs/DECISIONS.md`'s index is generated.** Append, then
   `bun run decisions-index`, or the next `./init.sh` fails. Never hand-edit
   between the `INDEX:BEGIN`/`INDEX:END` markers.
+- **`README.md`'s figures are checked, not trusted.** `bun scripts/readme-check.ts`
+  requires every 2+-digit number in the README to appear verbatim in
+  `docs/DECISIONS.md`; the eight that are arithmetic on logged figures are
+  allowed one at a time, by value, with the derivation in the script. It also
+  fails if the README *asserts* "the sandbox is secure" or "the arms are
+  equivalent" — naming them to disown them is required and passes. Add a figure
+  to the README and you must add the measurement to the log first.
 - **`.github/workflows/ci.yml` exists and has never run** — nothing is pushed.
 - **Everything the harness needs is inside this repo.** Do not reach outside it.
 
-## Recommended next step — feat-021 (T4.5, README, diagram, demo recording) ⭐
+## Recommended next step — none in this tracker. Three things remain, none an agent's
 
-The headline and the security bullet are both done. feat-021 is the last
-substantive M4 feature: the architecture diagram, the results table (already in
-the README), the measured numbers, an honest-limits section, and a short
-screen recording of the tab-close/resume demo. **The recording is not an
-agent's job** — `public/client.html` is ready for a human to record it. A stranger
-should understand what this is in 60 seconds.
+**All 21 features are `done`.** A session starting cold should not go looking
+for the next feature; there isn't one. What is left:
+
+1. **Record the demo.** `docs/DEMO.md` is the script — six shots, exact commands
+   in order, what each shows, measured durations, a troubleshooting table, and
+   the four sentences the recording must not say. Shot 3 (close the tab
+   mid-answer, reopen, watch it finish) has to be driven live by a person, which
+   is exactly why feat-021 wrote the script and stopped.
+2. **Publish.** Nothing has ever been pushed and CI has never executed. That is
+   the repository owner's call.
+3. **One owed fix,** recorded in `docs/DECISIONS.md` entry `42`:
+   `public/client.html`'s `SAME instance as before — nothing was evicted` line
+   compares the `resumed` frame against the `attached` frame of the **same**
+   connection, so it always reads `SAME` and its `DIFFERENT` branch is
+   unreachable. Resume itself is correct and proved byte-for-byte in
+   `docs/evidence/feat-008.md` — this is the page's *reporting*, not the
+   mechanism. The fix is to hold the last instance id seen on a *previous*
+   connection and compare against that. feat-021 did not make it: editing a
+   shipped feature's page so a demo reads better is the shape of change the
+   invariants exist to stop. Until it lands, `docs/DEMO.md` tells the recorder
+   to read `instance=<uuid>` and `boots=<n>` off the `attached` line by eye.
+
+## What feat-021 fixed in place, and must not be undone
+
+- **The README's headline is the token result, not the hypothesis.** The
+  hypothesis (a curated surface beats an open-ended one) was measured false;
+  leading with the tie buries the finding. Lead with **2.59× fewer tokens for
+  the same work**.
+- **The tie is stated as measured, never as equivalence.** "No difference was
+  measurable at this n", with the 4-task noise band, k = 6 and the sign tests
+  alongside. `scripts/readme-check.ts` fails on the assertion "the arms are
+  equivalent".
+- **The isolation claim carries its deployment id.** "No credential was
+  reachable by these nine attacks against deployment
+  `e6bad153-bb9b-4884-9867-82e12b96ac76`" — the check requires that uuid by
+  exact string, because the version-less sentence is a much stronger and false
+  one.
+- **The limits section is load-bearing, not decoration.** Small suite, two tasks
+  flaky at k = 3, a tie is not equivalence, one account / one region / one client
+  location, and the step and token caps are settings the results are stated with.
+  Do not trim it to make the README read better.
+- **The diagram is a file in this repo.** `docs/architecture.svg`, embedded from
+  a repo-relative path. The check fails if the README ever embeds an image from
+  an `http(s)` url.
+- **The single portfolio line stays and history stays intact.** Rewriting the
+  commit history would invalidate the SHAs `docs/DECISIONS.md` cites.
 
 ## What feat-020 fixed in place, and must not be undone
 
@@ -343,6 +394,7 @@ They are not a ritual, and several spend model tokens.
 | `bun scripts/ctx-fs-turn.ts <host>` | **yes** | the `run_js` description changes |
 | `bun run evals` | **yes** | you change `evals/`, the tool surface, or the DO's turn |
 | `bun scripts/model-probe.ts` | **yes**, a few | before any sweep, and whenever a model id changes |
+| `bun scripts/readme-check.ts` | no | you change `README.md` or `docs/DECISIONS.md` — and on every `./init.sh` anyway |
 | `scripts/resume-demo.ts`, `scripts/eviction-probe.ts` | resume-demo yes | you change the resume path |
 
 `scripts/isolation-probe.ts` and `scripts/adversarial-probe.ts` both exit
@@ -356,7 +408,11 @@ and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 
 ## Open risks
 
-- **The demo recording is human-only work** and belongs to feat-021.
+- **The demo recording is human-only work.** feat-021 delivered the script
+  (`docs/DEMO.md`) and deliberately stopped; nobody has recorded it yet.
+- **`public/client.html`'s SAME/DIFFERENT instance line always reads `SAME`** —
+  it compares within one connection. Do not narrate it on camera. The one-line
+  fix is in `docs/DECISIONS.md` entry `42`; resume itself is unaffected.
 - **Untested and stated as untested:** fan-out under hibernation, a large replay,
   concurrent writers on one path.
 

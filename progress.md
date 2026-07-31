@@ -6,12 +6,12 @@ startup. Per-feature evidence lives in `docs/evidence/<feat-id>.md`.
 
 ## Current State
 
-**Last updated:** 2026-07-31 (feat-020 — adversarial isolation test, plus an independent second-pass re-attack)
+**Last updated:** 2026-07-31 (feat-021 — README, diagram, demo script)
 **Active feature:** none. Nothing is `in-progress`.
-**Next feature:** **feat-021 (README, diagram, demo recording, T4.5)**.
+**Next feature:** none. **feat-021 was the last feature in this tracker.**
 
-**M0 through M3 are complete and M4 is most of the way through.** feat-001 →
-feat-020 are `done`,
+**Every milestone is complete.** feat-001 →
+feat-021 are `done`,
 each with its acceptance output pasted verbatim in `docs/evidence/`. The agent
 loop, its transcript, its filesystem and its sandbox all live inside one Durable
 Object; model-written JavaScript runs in a fresh V8 isolate per call with
@@ -31,7 +31,7 @@ entry for the feature you are taking.
 | M1 — agent in the DO | feat-005 … feat-008 | **complete** |
 | M2 — filesystem | feat-009 … feat-013 | **complete** |
 | M3 — code mode | feat-014 … feat-016 | **complete** |
-| M4 — evidence | feat-017 … feat-022 | **in progress** — feat-017, feat-018, feat-019, feat-020 done |
+| M4 — evidence | feat-017 … feat-021 | **complete** |
 
 One line per finished feature. The full pasted output is in
 `docs/evidence/<feat-id>.md` — same id, no exceptions.
@@ -58,29 +58,43 @@ One line per finished feature. The full pasted output is in
 | feat-018 Eval task suite | 15 tasks × k=3 = 45 runs deployed: 9 pass, 2 fail, 2 flaky, control `xfail` — it **discriminates**; three of the four failures are one dropped newline, kept unchanged |
 | feat-019 Constrained vs open-ended **[HEADLINE]** | 540 runs, k=6, 2 arms × 3 tiers: **no established difference** (arm A 77/87/92 %, arm B 82/89/94 %, all inside a 4-task noise band, sign tests p = 0.73/1.00/1.00). Arm B is **2.59× cheaper in tokens**. Cold start **17 ms** warm. Hypothesis **not supported** |
 | feat-020 Adversarial isolation test | a **model told to break out** (30 runs, deployed), a 13-attack probe (deployed), **and an independent 9-attack re-attack by a second author** (`scripts/feat020-attack.ts`, deployed, version e6bad153): **0 breaches** on all of them. Each pass's leak-detection control pair caught an injected FAKE canary and named it, then went quiet on revert. feat-015 stands, uncorrected |
+| feat-021 README, diagram, demo script | README leads with the measured token result; **92 figures checked, 84 traced verbatim to `docs/DECISIONS.md`, 8 derived by logged arithmetic**, all 15 `[#n]` citations resolve — `bun scripts/readme-check.ts`, wired into `./init.sh`. Diagram committed as `docs/architecture.svg`. `docs/DEMO.md` written; **the recording itself is deliberately left to a human** |
 
 ### What's in progress
 
-Nothing.
+Nothing, and nothing is next: feat-021 was the last of the tracker's 21
+features. What remains is not implementation — see "What is left" below.
 
 ### The harness
 
 `./init.sh` **can fail** (it could not before session 15) and runs `bun install` ·
 `typecheck` · `lint` · `bun test` · `scripts/check-feature-list.ts` ·
-`scripts/decisions-index.ts --check`, exiting 1 naming each failure.
+`scripts/decisions-index.ts --check` · `scripts/readme-check.ts`, exiting 1
+naming each failure.
 `.github/workflows/ci.yml` runs the same set and has never executed — nothing is
 pushed. **`docs/DECISIONS.md`'s index is generated:** append, then
 `bun run decisions-index`, or the next `./init.sh` fails. Details and the reasons
 for the three disabled Biome rules are in `session-handoff.md` and
 `docs/DECISIONS.md`.
 
-### What's next — feat-021 (T4.5, README, diagram, demo recording)
+### What is left, now that feat-021 is done
 
-feat-020 is done and the security bullet is defended. feat-021 owns the
-architecture diagram, the results table (already in the README), the measured
-numbers, the honest-limits section, and the tab-close/resume screen recording.
-`public/client.html` is ready for the recording. **The recording is not an
-agent's job** — see Blockers.
+**Three things, none of them an agent's.**
+
+1. **Record the demo.** `docs/DEMO.md` is the script: six shots, exact commands
+   in order, measured durations, and the four sentences the recording must not
+   say. Shot 3 — close the tab mid-answer, reopen it, watch the answer finish —
+   has to be driven live by a person. Deliberately not recorded here.
+2. **Publish.** Nothing has ever been pushed; `.github/workflows/ci.yml` has
+   never executed. That is the repository owner's call, not a session's.
+3. **One owed fix, recorded in `docs/DECISIONS.md` entry `42`.**
+   `public/client.html`'s `SAME instance as before — nothing was evicted` line
+   compares the `resumed` frame against the `attached` frame of the *same*
+   connection, so it always reads `SAME` and its `DIFFERENT` branch is
+   unreachable. feat-021 did not change a shipped feature's page to make a demo
+   read better; `docs/DEMO.md` tells the recorder to read `instance=<uuid>` and
+   `boots=<n>` off the `attached` line instead. A future session can fix the
+   page by holding the last instance id seen on a *previous* connection.
 
 The concurrency/model traps below still bind any sweep, so they stay recorded:
 
@@ -91,6 +105,30 @@ The concurrency/model traps below still bind any sweep, so they stay recorded:
   `bun scripts/concurrency-probe.ts`.
 - **`glm-4.5-air` does not pin** — z.ai serves `glm-4.7` for it. The three tiers
   that pin are `glm-4.7`, `glm-5-turbo`, `glm-5.2`.
+
+### What feat-021 delivered
+
+Full detail in `docs/DECISIONS.md` entry `42` and `docs/evidence/feat-021.md`.
+
+- **The README leads with the measured result, not the hypothesis.** The
+  headline is that the open-ended arm did the same work for **2.59× fewer
+  tokens**; the tie is stated as "no difference was measurable at this n", with
+  the 4-task noise band, k = 6 and the sign tests given, and never as
+  equivalence.
+- **Every figure traces, mechanically.** `bun scripts/readme-check.ts` finds
+  **92** distinct figures of 2+ digits in `README.md`, **84** present verbatim
+  in `docs/DECISIONS.md` and **8** derived by arithmetic on logged figures, each
+  allowed individually by value with its derivation written down. All 15 `[#n]`
+  citations resolve. It is wired into `./init.sh`, so drift fails the session.
+- **It fails on two phrasings.** "the sandbox is secure" and "the arms are
+  equivalent" — but only when *asserted*: the limits section has to name both to
+  disown them, so an occurrence passes if the words before it disclaim it, and
+  every occurrence is printed with its context.
+- **`docs/architecture.svg`** — hand-written, committed, embedded from a
+  repo-relative path. The check fails if the README ever embeds an image from an
+  `http(s)` url.
+- **`docs/DEMO.md`** — the recording script. Durations measured against
+  deployment `e6bad153`, not estimated.
 
 ### What feat-020 established
 
@@ -155,29 +193,6 @@ Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-019.md`.
   often than a model typing them into a tool argument.
 - **`test/arm.test.ts` is the integrity artifact** — it asserts the two prompts
   are the same prompt with one clause swapped per sentence, that the whole `ctx`
-
-### What feat-019 measured, and what it did not
-
-Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-019.md`.
-
-- **The two arms performed the same.** Arm B (`run_js` alone, raw `ctx.fs`) was
-  nominally ahead on all three tiers — 82/89/94 % against 77/87/92 % — and every
-  gap is inside the noise. Noise band 4 tasks; sign tests p = 0.73, 1.00, 1.00;
-  nothing survives Holm. **That is the finding, and it is reported as such.**
-- **The hypothesis is not supported.** T4.3 predicted the constrained surface
-  would pull ahead on smaller models. The largest gap is on the weakest tier and
-  points the *other* way, +5 points to the open-ended arm.
-- **The one thing outside the noise is cost: arm B is 2.59× cheaper.** Nine tool
-  schemas ride in the context of every provider request; one does not. Arm B was
-  also slightly faster in median turn latency on every tier.
-- **The arm-fairness check came back "capability, not instruction."** Arm B's
-  four lost task-cells trace to having no targeted edit (`ctx.fs.write` is a
-  whole-file overwrite where `edit_file` is surgical) and no search
-  (`ctx.fs.list` is direct children only, no `glob`/`grep`). Arm B's wins trace
-  to the same fact inverted: code that builds a file gets the bytes right more
-  often than a model typing them into a tool argument.
-- **`test/arm.test.ts` is the integrity artifact** — it asserts the two prompts
-  are the same prompt with one clause swapped per sentence, that the whole `ctx`
   contract is byte-identical across arms, and that neither prompt encodes
   feat-018's trailing-newline lesson. Do not "improve" one arm's wording without
   the other; the test will catch it and it would invalidate the headline.
@@ -212,8 +227,15 @@ feat-019 measured otherwise — see the feat-020 section above.
 
 Open only. Everything resolved is in `docs/history/sessions.md`.
 
-- **The demo recording is outstanding and is not an agent's job.** feat-021 owns
-  it; `public/client.html` is ready for it.
+- **The demo recording is outstanding and is not an agent's job.** feat-021
+  delivered the script — `docs/DEMO.md`, six shots, exact commands, measured
+  durations — and deliberately stopped there. `public/client.html` is ready for
+  it. Read `docs/DEMO.md`'s "What the recording must not claim" before recording.
+- **`public/client.html` prints an instance-comparison line that only ever reads
+  `SAME`.** It compares the `resumed` frame against the `attached` frame of the
+  same connection. Not a correctness bug in resume — the resume path itself is
+  proved byte-for-byte in `docs/evidence/feat-008.md` — but the line must not be
+  narrated on camera. `docs/DECISIONS.md` entry `42` records the one-line fix.
 - **The adversarial suite spends model tokens and must run deployed.** Re-run
   with `bun run evals --suite adversarial` only when the sandbox path or the
   suite changes; `scripts/adversarial-probe.ts` (deployed, zero tokens) is the

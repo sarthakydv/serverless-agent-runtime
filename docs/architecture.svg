@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 700" width="980" height="700" font-family="ui-sans-serif, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Architecture: a browser tab opens a WebSocket to a Worker, which routes to one Durable Object per thread. The Durable Object holds the agent loop, the transcript in SQLite and a filesystem that stores small files inline in SQLite and spills large ones to R2. A run_js tool call creates a fresh V8 isolate through the Worker Loader binding; that isolate receives only a loopback host binding and reaches the filesystem back through capability stubs.">
+  <title>serverless-agent-runtime — request path and the run_js isolate</title>
+  <style>
+    .bg    { fill: #ffffff; }
+    .box   { fill: #f7f8fa; stroke: #30363d; stroke-width: 1.5; rx: 8; }
+    .boxin { fill: #ffffff; stroke: #8b949e; stroke-width: 1.25; rx: 6; }
+    .sand  { fill: #fff8e6; stroke: #9a6700; stroke-width: 1.5; rx: 8; }
+    .store { fill: #eef4ff; stroke: #1f4d8f; stroke-width: 1.5; rx: 8; }
+    .ext   { fill: #f2f2f2; stroke: #6e7681; stroke-width: 1.5; stroke-dasharray: 5 3; rx: 8; }
+    .h     { font-size: 15px; font-weight: 700; fill: #1f2328; }
+    .t     { font-size: 12.5px; fill: #1f2328; }
+    .d     { font-size: 11.5px; fill: #57606a; }
+    .m     { font-size: 11.5px; fill: #1f2328; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .lbl   { font-size: 11.5px; fill: #57606a; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .arrow { stroke: #30363d; stroke-width: 1.75; fill: none; marker-end: url(#head); }
+    .title { font-size: 18px; font-weight: 700; fill: #1f2328; }
+    .foot  { font-size: 11.5px; fill: #57606a; }
+  </style>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#30363d"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="980" height="700"/>
+
+  <text class="title" x="40" y="36">serverless-agent-runtime — one request, and one <tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">run_js</tspan> call</text>
+  <text class="d" x="40" y="56">Nothing here is always-on. The Durable Object is created on demand and evicted when idle; the isolate lives for one call.</text>
+
+  <!-- ============ left spine: browser -> worker -> DO -> stores ============ -->
+
+  <!-- browser -->
+  <rect class="box" x="40" y="80" width="360" height="58"/>
+  <text class="h" x="56" y="104">Browser tab</text>
+  <text class="m" x="56" y="124">public/client.html — one file, no build step</text>
+
+  <path class="arrow" d="M 220 138 L 220 186"/>
+  <text class="lbl" x="232" y="157">wss://…/thread/:id/ws</text>
+  <text class="lbl" x="232" y="173">secret in Sec-WebSocket-Protocol</text>
+
+  <!-- worker -->
+  <rect class="box" x="40" y="188" width="360" height="62"/>
+  <text class="h" x="56" y="212">Worker <tspan class="m">src/index.ts</tspan></text>
+  <text class="t" x="56" y="232">parse route · check shared secret · forward</text>
+  <text class="d" x="56" y="245">stateless — it owns nothing</text>
+
+  <path class="arrow" d="M 220 250 L 220 298"/>
+  <text class="lbl" x="232" y="275">AGENT_THREAD.idFromName(threadId)</text>
+
+  <!-- durable object -->
+  <rect class="box" x="40" y="300" width="360" height="196"/>
+  <text class="h" x="56" y="324">Durable Object <tspan class="m">AgentThread</tspan> — one per thread</text>
+  <text class="d" x="56" y="341">tenant id bound in the constructor from ctx.id.name</text>
+
+  <rect class="boxin" x="56" y="352" width="328" height="38"/>
+  <text class="t" x="68" y="368">agent loop (pi + GLM) · 9 tools</text>
+  <text class="d" x="68" y="382">hibernatable WebSocket · resume by event seq</text>
+
+  <rect class="boxin" x="56" y="398" width="156" height="38"/>
+  <text class="t" x="68" y="414">transcript</text>
+  <text class="d" x="68" y="428">messages · events</text>
+
+  <rect class="boxin" x="228" y="398" width="156" height="38"/>
+  <text class="t" x="240" y="414">FileStore</text>
+  <text class="d" x="240" y="428">grep · glob, hand-written</text>
+
+  <text class="d" x="56" y="462">CPU 5 000 ms (platform) · wall 20 000 ms (here)</text>
+  <text class="d" x="56" y="478">result 65 536 chars · ctx.fs 4 MiB per call, 32 MiB per run</text>
+
+  <!-- stores -->
+  <path class="arrow" d="M 130 496 L 130 546"/>
+  <path class="arrow" d="M 306 496 L 306 546"/>
+  <text class="lbl" x="46" y="522">≤ 1 MiB</text>
+  <text class="lbl" x="322" y="522">&gt; 1 MiB</text>
+
+  <rect class="store" x="40" y="548" width="176" height="62"/>
+  <text class="h" x="56" y="572">DO SQLite</text>
+  <text class="t" x="56" y="590">file bytes inline</text>
+  <text class="d" x="56" y="603">row ceiling 2 200 000 B</text>
+
+  <rect class="store" x="224" y="548" width="176" height="62"/>
+  <text class="h" x="240" y="572">R2</text>
+  <text class="t" x="240" y="590">object; row holds a pointer</text>
+  <text class="d" x="240" y="603">key prefixed by tenant</text>
+
+  <!-- ============ right: provider ============ -->
+
+  <rect class="ext" x="620" y="80" width="320" height="58"/>
+  <text class="h" x="636" y="104">z.ai — GLM</text>
+  <text class="t" x="636" y="124">chat completions, SSE</text>
+
+  <path class="arrow" d="M 400 360 L 500 360 L 500 109 L 612 109"/>
+  <text class="lbl" x="512" y="200">token deltas</text>
+  <text class="lbl" x="512" y="216">stream out over the</text>
+  <text class="lbl" x="512" y="232">same socket</text>
+
+  <!-- ============ right: the isolate ============ -->
+
+  <rect class="sand" x="620" y="300" width="320" height="196"/>
+  <text class="h" x="636" y="324">Fresh V8 isolate — one per <tspan class="m">run_js</tspan></text>
+  <text class="d" x="636" y="341">created by env.LOADER, torn down after the call</text>
+
+  <rect class="boxin" x="636" y="352" width="288" height="52"/>
+  <text class="m" x="648" y="370">env = { host }</text>
+  <text class="d" x="648" y="386">and nothing else — no ZAI_API_KEY, no R2,</text>
+  <text class="d" x="648" y="398">no LOADER, no AGENT_THREAD, no bare fetch</text>
+
+  <rect class="boxin" x="636" y="412" width="288" height="66"/>
+  <text class="m" x="648" y="430">ctx = { fs, http, log }</text>
+  <text class="d" x="648" y="446">capability stubs — RPC handles, not values</text>
+  <text class="d" x="648" y="460">fs is this tenant's only; http is allowlisted;</text>
+  <text class="d" x="648" y="472">host.capabilities() takes no tenant argument</text>
+
+  <path class="arrow" d="M 400 402 L 612 402"/>
+  <text class="lbl" x="418" y="394">run_js(source) → LOADER.get(…)</text>
+
+  <path class="arrow" d="M 612 452 L 400 452"/>
+  <text class="lbl" x="418" y="470">ctx.fs / ctx.log, over RPC</text>
+
+  <text class="foot" x="620" y="548">Model-written TypeScript runs here instead of bash.</text>
+  <text class="foot" x="620" y="566">There is no shell, no VM and no container anywhere in this picture.</text>
+  <text class="foot" x="620" y="590">Every number on this diagram is a measured or configured value;</text>
+  <text class="foot" x="620" y="608">see docs/DECISIONS.md.</text>
+
+  <line x1="40" y1="644" x2="940" y2="644" stroke="#d0d7de" stroke-width="1"/>
+  <text class="foot" x="40" y="666">Isolate cold start on a warm Durable Object: median 17 ms (p90 26 ms), n = 80, every call reporting callsInThisIsolate = 1.</text>
+  <text class="foot" x="40" y="684">Cold thread — the call that also constructs the Durable Object: median 605 ms, paid once per thread.</text>
+</svg>

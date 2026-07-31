@@ -55,6 +55,20 @@ run_check "decisions index (run: bun scripts/decisions-index.ts)" \
   bun scripts/decisions-index.ts --check
 
 echo ""
+echo "=== README figures ==="
+# Same argument as the decisions index above: a README whose numbers no longer
+# trace to docs/DECISIONS.md is worse than none, because it is trusted. Drift
+# fails the session rather than sitting there. Quiet on success — the full
+# report is 60 lines and belongs in `bun scripts/readme-check.ts`, not here.
+README_REPORT=$(bun scripts/readme-check.ts 2>&1)
+if [ $? -eq 0 ]; then
+  echo "$README_REPORT" | tail -1
+else
+  echo "$README_REPORT"
+  fail "README figures (run: bun scripts/readme-check.ts)"
+fi
+
+echo ""
 echo "=== Secrets check ==="
 if [ -f .dev.vars ]; then
   echo ".dev.vars present"

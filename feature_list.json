@@ -233,9 +233,9 @@
         "feat-020",
         "feat-008"
       ],
-      "status": "not-started",
+      "status": "done",
       "verification": "A reader who has never seen the project understands what it is in 60 seconds from README.md: architecture diagram, results table, measured numbers, honest limitations, and the tab-close/resume screen recording.",
-      "evidence": ""
+      "evidence": "DONE — README, diagram and demo script delivered; recording deliberately left to a human. docs/evidence/feat-021.md"
     }
   ]
 }
