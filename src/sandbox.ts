@@ -63,6 +63,7 @@
 
 import { RpcTarget } from "cloudflare:workers";
 import type { FileStore } from "./fs";
+import { MAX_FS_CALL_BYTES, MAX_FS_RUN_BYTES } from "./exec-limits";
 
 /**
  * A capability refusing a request.
@@ -166,9 +167,47 @@ export class SandboxFs extends RpcTarget {
    */
   readonly #store: FileStore;
 
-  constructor(store: FileStore) {
+  /**
+   * The per-execution byte budget (feat-016), **shared, not owned.**
+   *
+   * It is handed in rather than created here, and that is the whole design.
+   * `env.host.capabilities()` is callable from sandbox code as often as it
+   * likes, and each call builds a fresh `SandboxFs` — so a budget that lived on
+   * this object would be reset by asking for a second one, and the cap would be
+   * decorative. The Durable Object owns it and passes the same object to every
+   * `SandboxFs` it builds for one execution.
+   */
+  readonly #budget: FsBudget;
+
+  constructor(store: FileStore, budget: FsBudget) {
     super();
     this.#store = store;
+    this.#budget = budget;
+  }
+
+  /**
+   * Charge `bytes` against both caps, or refuse.
+   *
+   * Charged **before** the operation, not after: a budget that is checked after
+   * the fact has already let the bytes through, and the point of the run budget
+   * is that the 7 478th write does not happen rather than that it is regretted.
+   */
+  #spend(bytes: number, what: string): void {
+    if (bytes > MAX_FS_CALL_BYTES) {
+      throw new SandboxError(
+        `${what} is ${bytes} bytes, over the ${MAX_FS_CALL_BYTES}-byte limit ` +
+          "for a single ctx.fs call. Split it, or write a summary instead.",
+      );
+    }
+    if (this.#budget.spent + bytes > MAX_FS_RUN_BYTES) {
+      throw new SandboxError(
+        `this run has already moved ${this.#budget.spent} bytes through ` +
+          `ctx.fs and ${what} would take it past the ${MAX_FS_RUN_BYTES}-byte ` +
+          "limit for one execution. This is almost always a loop that writes " +
+          "on every pass. Nothing was written.",
+      );
+    }
+    this.#budget.spent += bytes;
   }
 
   /**
@@ -183,6 +222,12 @@ export class SandboxFs extends RpcTarget {
   async read(path: unknown): Promise<string | null> {
     const bytes = await this.#store.read(requireString(path, "path"));
     if (bytes === null) return null;
+    // Charged on the way back, which is the only place it can be: the size is
+    // not known until the row (or the R2 object) has been fetched. So this
+    // bounds what crosses into the *sandbox*, not what the store loads — a
+    // 5 MB file is still read into the Durable Object before it is refused.
+    // Stated rather than implied, because it is the weaker of the two halves.
+    this.#spend(bytes.byteLength, `${String(path)}`);
     try {
       // `ignoreBOM: true` keeps a leading U+FEFF as a character instead of
       // silently eating it, which is the same call feat-012's grep made ("a
@@ -207,10 +252,11 @@ export class SandboxFs extends RpcTarget {
    * claims is unreachable.
    */
   async write(path: unknown, content: unknown): Promise<SandboxWriteResult> {
-    const stat = await this.#store.write(
-      requireString(path, "path"),
-      new TextEncoder().encode(requireString(content, "content")),
-    );
+    const encoded = new TextEncoder().encode(requireString(content, "content"));
+    // Before the store is touched, so a refused write leaves no row, no R2
+    // object and nothing to collect.
+    this.#spend(encoded.byteLength, `writing ${String(path)}`);
+    const stat = await this.#store.write(requireString(path, "path"), encoded);
     return { path: stat.path, size: stat.size };
   }
 
@@ -327,6 +373,25 @@ export interface SandboxCapabilities {
 }
 
 /**
+ * One execution's `ctx.fs` byte budget (feat-016).
+ *
+ * A mutable counter in a plain object, deliberately: it has to be *shared* by
+ * every `SandboxFs` built during one run, and sharing is what an object
+ * reference gives and a number does not. The Durable Object creates it and
+ * `AgentThread.runSandbox` decides its lifetime — see {@link MAX_FS_RUN_BYTES}
+ * for why it cannot live on the capability itself.
+ */
+export interface FsBudget {
+  /** Bytes read plus bytes written so far in this execution. */
+  spent: number;
+}
+
+/** A fresh budget, at zero. */
+export function createFsBudget(): FsBudget {
+  return { spent: 0 };
+}
+
+/**
  * Build the capabilities. Called by the Durable Object and nowhere else.
  *
  * `store` is the DO's `FileStore`, already carrying the tenant id from the DO
@@ -337,9 +402,10 @@ export interface SandboxCapabilities {
 export function createCapabilities(
   store: FileStore,
   appendLog: (level: SandboxLogEntry["level"], text: string) => number,
+  budget: FsBudget,
 ): SandboxCapabilities {
   return {
-    fs: new SandboxFs(store),
+    fs: new SandboxFs(store, budget),
     http: new SandboxHttp(),
     log: new SandboxLog(appendLog),
   };

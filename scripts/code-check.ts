@@ -386,8 +386,18 @@ for (const [i, call] of runJsCalls.entries()) {
   );
 }
 
-// Every isolate must report itself fresh and empty. This is the feat-002 /
-// feat-003 evidence, re-taken by every execution rather than once.
+// Every isolate must report itself fresh, and must report exactly the one
+// binding it is supposed to have. This is the feat-002 / feat-003 evidence,
+// re-taken by every execution rather than once.
+//
+// **The env assertion was stale and read `length === 0` until feat-016.** It
+// was written when feat-014's isolate really did have an empty `env`, and
+// feat-015 then put one loopback binding there on purpose — so it had been
+// failing for a reason that was not a defect. `["host"]` exactly is feat-015's
+// own recorded requirement, and it is a *stronger* check than the one it
+// replaces rather than a relaxation of it: an empty env would now fail too,
+// because it would mean `ctx` never reached the sandbox, and any second key
+// would mean something reached the isolate that `runCode` did not put there.
 if (runJsResults.length > 0) {
   check(
     runJsResults.every((event) => event.result?.callsInThisIsolate === 1),
@@ -396,9 +406,12 @@ if (runJsResults.length > 0) {
   );
   check(
     runJsResults.every(
-      (event) => (event.result?.envKeys ?? ["?"]).length === 0,
+      (event) =>
+        Array.isArray(event.result?.envKeys) &&
+        event.result.envKeys.length === 1 &&
+        event.result.envKeys[0] === "host",
     ),
-    "every isolate reported an empty env",
+    'every isolate reported exactly one binding, ["host"]',
     JSON.stringify(runJsResults.map((event) => event.result?.envKeys)),
   );
 }

@@ -2124,3 +2124,76 @@ Also: `bun run typecheck` was not re-run after the new tests were appended, and
 `./init.sh` caught it — `what: string` had widened where `RunTruncation` was
 wanted. The gate worked, which is the whole argument for having one that can
 fail.
+
+---
+
+# Session 16, follow-up — the two things feat-016 first left open
+
+Both were named in feat-016's own evidence as residual rather than hidden, and
+both were then asked for. They are recorded together because the second one is
+three lines and the first one is a design decision.
+
+## `ctx.fs` was unbounded in bytes
+
+feat-015 stated it, feat-016's first pass restated it, and feat-016's liveness
+probe demonstrated it without meaning to: **7 477 writes in 20 seconds**, and
+nothing counted a byte. The wall clock bounded how *long* a sandbox could spill
+for; nothing bounded how *much*.
+
+**The design question that decided the implementation, and it is the whole of
+this entry.** A byte budget has to live somewhere, and the obvious place is
+wrong. `env.host.capabilities()` is callable from sandbox code as often as it
+likes — that is measured, and it is written into `src/code-mode.ts`'s header —
+and every call constructs a fresh `SandboxFs`. So a budget held *by the
+capability* would be reset to zero by a loop that simply asked for another one,
+and the cap would have been decorative while looking exactly like a cap.
+
+The budget is therefore owned by the Durable Object, created in `runSandbox`, and
+passed into `createCapabilities`. The deployed probe attacks precisely that: the
+loop calls `env.host.capabilities()` on **every single pass** before writing, and
+it still stopped at exactly 33 554 432 bytes after 16 writes of 2 MiB. That is
+the bypass being closed on the real RPC path rather than in a unit test.
+
+Three smaller decisions, each recorded rather than assumed:
+
+- **The per-call cap is bounded from below by existing evidence.** It has to stay
+  above `SPILLOVER_THRESHOLD`, because feat-015's isolation probe proves the
+  tenant-prefixed R2 key by writing `SPILLOVER_THRESHOLD + 1` bytes from inside
+  the sandbox. A cap at or below 1 MiB would have deleted a piece of existing
+  evidence in order to add a new one. The probe was re-run deployed after the
+  change and `/spilled.txt` is still 1 048 577 bytes at `storage: r2`.
+- **Reads and writes share one budget**, because the risk is the same one and two
+  budgets would be two numbers to justify instead of one.
+- **The read half is weaker, and says so.** A read is charged after the store has
+  fetched it, because the size is not known until then — so it bounds what
+  crosses into the sandbox, not what the Durable Object loads.
+
+Concurrency resolves in the strict direction: the budget is reset only when no
+run is in flight, so two overlapping executions share one allowance. Resetting
+per run unconditionally would have let N concurrent runs spend N budgets, and
+five concurrent runs against one thread is a shape this repository has already
+measured.
+
+All three gates were broken on purpose and watched to fail before being restored
+— including the bypass, by minting a budget per capability object, which failed
+three tests including the control.
+
+## `scripts/code-check.ts`'s stale env assertion
+
+It asserted `envKeys.length === 0`, written when feat-014's isolate really did
+have an empty `env`. feat-015 then put one loopback binding there deliberately,
+and `envKeys` reading exactly `["host"]` became feat-015's *own recorded
+requirement* — so the script had been failing ever since for a reason that was
+not a defect.
+
+It now asserts exactly `["host"]`, which is **stronger** than what it replaced
+rather than a relaxation: an empty env fails too, because that would mean `ctx`
+never reached the sandbox, and a second key fails, because that would mean
+something reached the isolate that `runCode` did not put there.
+
+**Worth knowing before reading the result:** `code-check.ts` at 10/11 is its
+recorded expected state, not a regression. The remaining failure — the model
+prefixing the CSV with a single space, 2 035 stored against 2 034 generated — is
+the one feat-014's own evidence file calls *"the check working"*, because ground
+truth is deliberately taken from the STORED content and all three answers still
+matched. A cold session that "fixes" that one has broken the check.

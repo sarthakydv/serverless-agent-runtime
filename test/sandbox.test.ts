@@ -9,6 +9,8 @@ import {
 import {
   checkUrl,
   createCapabilities,
+  createFsBudget,
+  type FsBudget,
   HTTP_ALLOWLIST,
   MAX_HTTP_BODY_BYTES,
   readCapped,
@@ -19,6 +21,7 @@ import {
   type SandboxCapabilities,
   type SandboxLogEntry,
 } from "../src/sandbox";
+import { MAX_FS_CALL_BYTES, MAX_FS_RUN_BYTES } from "../src/exec-limits";
 
 /**
  * feat-015 — the capability boundary, attacked from the host side.
@@ -129,6 +132,7 @@ let caps: SandboxCapabilities;
  * the array is what a test can read back, and `seq` counts the same way.
  */
 let hostLog: SandboxLogEntry[];
+let budget: FsBudget;
 
 beforeEach(() => {
   r2 = bucket();
@@ -136,11 +140,16 @@ beforeEach(() => {
   r2.asked.length = 0;
   store = new FileStore(storage(), r2, "alice");
   hostLog = [];
-  caps = createCapabilities(store, (level, text) => {
-    const seq = hostLog.length + 1;
-    hostLog.push({ level, text, seq });
-    return seq;
-  });
+  budget = createFsBudget();
+  caps = createCapabilities(
+    store,
+    (level, text) => {
+      const seq = hostLog.length + 1;
+      hostLog.push({ level, text, seq });
+      return seq;
+    },
+    budget,
+  );
 });
 
 /** Content large enough to be routed to R2 rather than kept in the row. */
@@ -333,7 +342,7 @@ describe("ATTACK: rebind the tenant id the capability was constructed with", () 
     // the point is not that mutation is impossible — a JavaScript object can be
     // scribbled on — but that scribbling on it changes nothing about where the
     // Durable Object writes. The store is the one the DO constructed.
-    const honest = new SandboxFs(store);
+    const honest = new SandboxFs(store, budget);
     await honest.write("/after.txt", spilling());
 
     expect(store.stat("/after.txt")!.r2Key!.startsWith("tenant/alice/")).toBe(
@@ -456,11 +465,15 @@ describe("ctx.log — the number the sandbox cannot compute", () => {
     // Object's, not theirs. That is why `SandboxLog` holds a callback and not
     // an array — the entries have to outlive the run and the isolate.
     caps.log.info("first run");
-    const second = createCapabilities(store, (level, text) => {
-      const seq = hostLog.length + 1;
-      hostLog.push({ level, text, seq });
-      return seq;
-    });
+    const second = createCapabilities(
+      store,
+      (level, text) => {
+        const seq = hostLog.length + 1;
+        hostLog.push({ level, text, seq });
+        return seq;
+      },
+      budget,
+    );
     expect(second.log.info("second run")).toBe(2);
     expect(hostLog.map((entry) => entry.text)).toEqual([
       "first run",
@@ -475,3 +488,130 @@ function methodsOf(cls: { prototype: object }): string[] {
     .filter((name) => name !== "constructor")
     .sort();
 }
+
+/**
+ * feat-016 — the `ctx.fs` byte budget.
+ *
+ * The hole this closes was stated as a residual limit by feat-015 and again by
+ * feat-016's first pass: `ctx.fs.write` took a string of any length, so a
+ * sandbox that provably cannot read another tenant's file could still spill
+ * unbounded bytes to R2. The wall clock bounded how *long* it could do that for
+ * and nothing bounded how *much* — the liveness probe wrote 7 477 times in 20 s.
+ *
+ * Both directions are checked throughout. A cap that refused everything would
+ * pass a suite that only tried to exceed it.
+ */
+describe("ctx.fs is bounded in bytes, and the bound cannot be reset by asking again", () => {
+  test("CONTROL: ordinary writes and reads are untouched, and barely dent the budget", async () => {
+    await caps.fs.write("/small.txt", "hello");
+    expect(await caps.fs.read("/small.txt")).toBe("hello");
+    // 5 written + 5 read.
+    expect(budget.spent).toBe(10);
+    expect(budget.spent).toBeLessThan(MAX_FS_RUN_BYTES);
+  });
+
+  test("CONTROL: a write big enough to reach R2 still works", async () => {
+    // Load-bearing, not decorative. feat-015's isolation probe proves the
+    // tenant-prefixed R2 key by writing SPILLOVER_THRESHOLD + 1 bytes from
+    // inside the sandbox. A per-call cap at or below the spillover threshold
+    // would have deleted that evidence to add this feature's.
+    const stat = await caps.fs.write("/spilled.bin", spilling());
+    expect(stat.size).toBe(SPILLOVER_THRESHOLD + 1);
+    expect(store.stat("/spilled.bin")!.storage).toBe("r2");
+  });
+
+  test("one write over the per-call cap is refused, and nothing is written", async () => {
+    const path = "/too-big.bin";
+    await expect(
+      caps.fs.write(path, "x".repeat(MAX_FS_CALL_BYTES + 1)),
+    ).rejects.toThrow(SandboxError);
+
+    // Refused BEFORE the store is touched: no row, no R2 object, nothing to
+    // collect. A cap that wrote and then complained would not be a cap.
+    expect(store.stat(path)).toBeNull();
+    expect(r2.asked).toHaveLength(0);
+    expect(budget.spent).toBe(0);
+  });
+
+  test("the message names the size, the limit and what to do instead", async () => {
+    let message = "";
+    try {
+      await caps.fs.write("/too-big.bin", "x".repeat(MAX_FS_CALL_BYTES + 1));
+    } catch (err) {
+      message = String((err as Error).message);
+    }
+    expect(message).toContain(String(MAX_FS_CALL_BYTES + 1));
+    expect(message).toContain(String(MAX_FS_CALL_BYTES));
+    expect(message).toContain("Split it");
+  });
+
+  test("a loop is bounded in total, not just per call — the actual hole", async () => {
+    // Every one of these is far inside the per-call cap. Only the cumulative
+    // budget stops them, which is the case the wall clock alone did not cover.
+    const chunk = "y".repeat(1024 * 1024);
+    let writes = 0;
+    let refusal = "";
+    try {
+      for (let i = 0; i < 100; i++) {
+        await caps.fs.write(`/loop-${i}.bin`, chunk);
+        writes++;
+      }
+    } catch (err) {
+      refusal = String((err as Error).message);
+    }
+
+    expect(writes).toBe(MAX_FS_RUN_BYTES / chunk.length);
+    expect(refusal).toContain("one execution");
+    expect(budget.spent).toBeLessThanOrEqual(MAX_FS_RUN_BYTES);
+    // The write that would have crossed the line did not happen.
+    expect(store.stat(`/loop-${writes}.bin`)).toBeNull();
+  });
+
+  test("reads spend the same budget as writes, because they carry the same risk", async () => {
+    await caps.fs.write("/data.bin", "z".repeat(1000));
+    const after = budget.spent;
+    await caps.fs.read("/data.bin");
+    expect(budget.spent).toBe(after + 1000);
+  });
+
+  test("ATTACK: ask for a second capability object to get a fresh allowance", async () => {
+    // The bypass this design exists to close. `env.host.capabilities()` is
+    // callable from sandbox code as often as it likes, and every call builds a
+    // new SandboxFs — so a budget that lived on the capability would be reset
+    // by a loop that simply asked for another one. It is owned by the Durable
+    // Object and handed in, so a second capability shares the first's spend.
+    await caps.fs.write("/first.bin", "a".repeat(1024));
+    expect(budget.spent).toBe(1024);
+
+    const second = createCapabilities(
+      store,
+      (level, text) => {
+        const seq = hostLog.length + 1;
+        hostLog.push({ level, text, seq });
+        return seq;
+      },
+      budget,
+    );
+    await second.fs.write("/second.bin", "b".repeat(1024));
+
+    // 2048, not 1024. The second capability did not start from zero.
+    expect(budget.spent).toBe(2048);
+  });
+
+  test("ATTACK: scribble on the budget the capability was handed", async () => {
+    // Same shape as the tenant-rebind attack above, and the same answer: the
+    // object is reachable in this test because the test constructed it, but
+    // `#budget` is a private field, so nothing on the capability's public
+    // surface names it and no sandbox-supplied argument reaches it.
+    expect(Object.getOwnPropertyNames(caps.fs)).toEqual([]);
+    expect(JSON.stringify(caps.fs)).toBe("{}");
+    expect(methodsOf(SandboxFs)).toEqual(["list", "read", "remove", "write"]);
+    // No method takes a budget, a limit or a byte count — there is nothing to
+    // supply, which is why there is no test here that supplies one.
+    const surface = SandboxFs.prototype as unknown as Record<string, () => void>;
+    for (const name of methodsOf(SandboxFs)) {
+      // write(path, content) is the widest at two; nothing takes a third.
+      expect(surface[name]!.length).toBeLessThanOrEqual(2);
+    }
+  });
+});

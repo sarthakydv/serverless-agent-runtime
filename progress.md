@@ -51,7 +51,7 @@ One line per finished feature. The full pasted output is in
 | feat-013 File tool surface | seven file tools, counted by the deployed Worker rather than written down |
 | feat-014 `run_js` via the Worker Loader | the agent solves an arithmetic task by writing code; the guessing arm is shown |
 | feat-015 Capability stubs + tenant binding | ten attacks run deployed, every one fails |
-| feat-016 Execution limits | runaway dies at 7.5 s on a declared CPU ceiling, yielding loop at 20 s on the wall clock, DO never reconstructed |
+| feat-016 Execution limits | runaway dies at 7.5 s on a declared CPU ceiling, yielding loop at 20 s on the wall clock, `ctx.fs` bounded in bytes, DO never reconstructed |
 
 ### What's in progress
 
@@ -97,6 +97,12 @@ Two entries in `docs/DECISIONS.md`; verbatim output in
   handles it" would have been the wrong conclusion from the CPU result alone.
 - **`ctx.log` survives a killed run and `console.log` does not**, measured. The
   distinction feat-015 built is real rather than latent now.
+- **`ctx.fs` is bounded in bytes**, per call (4 MiB) and per execution (32 MiB),
+  against a budget the Durable Object owns — a loop asking `env.host.
+  capabilities()` for a fresh capability on every pass still stopped at exactly
+  33 554 432 bytes, measured deployed. The per-call cap sits **above** the 1 MiB
+  spillover threshold on purpose, so feat-015's sandbox-written R2 evidence still
+  holds.
 
 ## Blockers / Risks
 
@@ -112,10 +118,6 @@ Open only. Everything resolved is in `docs/history/sessions.md`.
   sockets on one thread), a replay large enough to matter, concurrent writers on
   one path, whether the M1 chain would deploy on the *free* plan (academic — the
   account is paid).
-- **`ctx.fs` is still unbounded in bytes.** feat-016 bounds time and output, not
-  storage. A sandbox can still spill to R2 for as long as its wall clock lasts —
-  the liveness probe wrote 7 477 times in 20 s and nothing capped it. Stated in
-  `docs/DECISIONS.md` rather than papered over.
 - **Concurrent runaways head-of-line block the thread.** Measured: Dynamic
   Workers are capped at **4 concurrent invocations per request**, and five
   runaways plus one ordinary run queued into waves — the ordinary run took
@@ -123,12 +125,6 @@ Open only. Everything resolved is in `docs/history/sessions.md`.
   Durable Object survived (boots unchanged), and `executionMode: "sequential"` on
   `run_js` is what keeps one model's batch from causing this. It is now a second,
   measured reason for that flag rather than only an ordering one.
-- **`scripts/code-check.ts` carries one stale assertion.** `every isolate
-  reported an empty env` expects `[]`, but feat-015 deliberately put one loopback
-  binding in `env` and `envKeys` reading exactly `["host"]` is feat-015's own
-  recorded requirement. It fails for a reason that is not a defect, and it was
-  left alone rather than quietly edited during feat-016 — fixing it belongs with
-  feat-014's acceptance.
 
 **Not a blocker — token spend.** feat-019 is 15 tasks × 2 arms × 3 model tiers =
 90 runs per sweep against GLM. The z.ai coding plan is generous enough that this
@@ -202,7 +198,7 @@ narrative is in `docs/history/sessions.md`.
 ## Deployed state
 
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, version
-`6a9f97c2-cde6-4d52-b14a-93ff69fb87be`. Secrets `AGENT_SHARED_SECRET` and
+`9819222c-3790-495a-875f-393d1a03b7e2`. Secrets `AGENT_SHARED_SECRET` and
 `ZAI_API_KEY` are both set. Every route except `/health` needs
 `x-agent-secret: <AGENT_SHARED_SECRET>` — value in `.dev.vars`, never pasted into
 a terminal. On the `/ws` upgrade only, the same secret may be offered as the

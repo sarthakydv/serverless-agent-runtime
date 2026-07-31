@@ -175,8 +175,8 @@
         "feat-014"
       ],
       "status": "done",
-      "verification": "bun scripts/limits-probe.ts <deployed-host> (17 checks, exits non-zero if any fails, zero model tokens). An infinite loop submitted through run_js terminates on the declared CPU ceiling and a yielding loop on the wall clock, both reporting a clean failure, with the Durable Object proved intact by feat-008's durable boot counter and a successful request afterwards. Output over the cap is truncated and says so. Both directions are checked: the controls fail the script if a limit fires on ordinary work or on output below the cap. Plus bun test test/code-mode.test.ts.",
-      "evidence": "DONE - an infinite loop terminates on the declared 5000ms CPU ceiling in ~7.5s and a yielding loop on the 20000ms wall clock, both reporting a clean typed failure, with the Durable Object never reconstructed (boots 1 before and after); output over the cap is truncated and says so. Full verbatim output: docs/evidence/feat-016.md"
+      "verification": "bun scripts/limits-probe.ts <deployed-host> (22 checks, exits non-zero if any fails, zero model tokens). An infinite loop submitted through run_js terminates on the declared CPU ceiling and a yielding loop on the wall clock, both reporting a clean failure, with the Durable Object proved intact by feat-008's durable boot counter and a successful request afterwards. Output over the cap is truncated and says so, and ctx.fs is bounded per call and per execution. Both directions are checked: the controls fail the script if a limit fires on ordinary work or on output below the cap. Plus bun test test/code-mode.test.ts.",
+      "evidence": "DONE - an infinite loop terminates on the declared 5000ms CPU ceiling in ~7.5s and a yielding loop on the 20000ms wall clock, ctx.fs is bounded per call and per execution against a budget a fresh capability object cannot refresh, and the Durable Object is never reconstructed (boots 1 before and after); output over the cap is truncated and says so. Full verbatim output: docs/evidence/feat-016.md"
     },
     {
       "id": "feat-017",

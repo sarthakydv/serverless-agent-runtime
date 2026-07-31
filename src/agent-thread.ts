@@ -16,6 +16,8 @@ import {
 import { runCode, type RunJsResult } from "./code-mode";
 import {
   createCapabilities,
+  createFsBudget,
+  type FsBudget,
   type SandboxCapabilities,
   type SandboxLogEntry,
 } from "./sandbox";
@@ -174,6 +176,25 @@ export class AgentThread extends DurableObject<Env> {
    */
   private instanceIdValue: string | undefined;
 
+  /**
+   * feat-016 — the `ctx.fs` byte allowance of the execution now in flight.
+   *
+   * Instance memory, not storage, and that is right: it bounds one execution,
+   * and an execution cannot outlive the instance running it. A budget persisted
+   * in SQLite would survive as an allowance nothing ever refunded — the same
+   * mistake `turnInFlight` avoids for the same reason.
+   */
+  private fsBudget: FsBudget = createFsBudget();
+
+  /**
+   * How many `runSandbox` calls are between their first and last line.
+   *
+   * The only thing it decides is whether {@link fsBudget} may be reset — see
+   * {@link runSandbox}. Not a lock: nothing waits on it, and it does not stop a
+   * second run starting.
+   */
+  private sandboxRunsInFlight = 0;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
 
@@ -313,8 +334,14 @@ export class AgentThread extends DurableObject<Env> {
    * `src/sandbox.ts` is the argument about what those three can do.
    */
   capabilities(): SandboxCapabilities {
-    return createCapabilities(this.fs, (level, text) =>
-      this.appendSandboxLog(level, text),
+    return createCapabilities(
+      this.fs,
+      (level, text) => this.appendSandboxLog(level, text),
+      // feat-016. The *current* budget, not a new one. Sandbox code can call
+      // `env.host.capabilities()` as often as it likes and every call lands
+      // here, so minting a budget in this method would hand a loop a fresh
+      // allowance on every iteration. {@link runSandbox} owns the lifetime.
+      this.fsBudget,
     );
   }
 
@@ -363,13 +390,33 @@ export class AgentThread extends DurableObject<Env> {
    */
   async runSandbox(code: string, input?: string): Promise<RunJsResult> {
     const before = this.read("sandbox_logs");
-    const isolate = await runCode(
-      this.env.LOADER,
-      code,
-      input,
-      this.sandboxHost(),
-    );
-    return { ...isolate, hostLog: this.sandboxLogsSince(before) };
+
+    // feat-016's `ctx.fs` byte budget. Reset only when nothing else is running,
+    // which is the strict direction under concurrency: two runs that overlap
+    // SHARE one allowance rather than each being handed a fresh one. Resetting
+    // per run unconditionally would let N concurrent runs spend N budgets, and
+    // five concurrent runs against one thread is a shape this repository has
+    // already measured (see docs/DECISIONS.md on the 4-per-request Dynamic
+    // Worker cap). `run_js` declares `executionMode: "sequential"`, so a model's
+    // own batch never gets here concurrently; two HTTP callers still can.
+    if (this.sandboxRunsInFlight === 0) this.fsBudget = createFsBudget();
+    this.sandboxRunsInFlight++;
+
+    try {
+      const isolate = await runCode(
+        this.env.LOADER,
+        code,
+        input,
+        this.sandboxHost(),
+      );
+      return { ...isolate, hostLog: this.sandboxLogsSince(before) };
+    } finally {
+      // `finally`, because `runCode` returning is not the only way out — the
+      // wall-clock abort unwinds through here too, and a counter that only
+      // decremented on the happy path would drift up and permanently freeze
+      // the budget at whatever the last runaway left it.
+      this.sandboxRunsInFlight--;
+    }
   }
 
   /**

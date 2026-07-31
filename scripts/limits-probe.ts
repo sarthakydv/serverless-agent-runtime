@@ -34,6 +34,8 @@
 
 import { readSharedSecret } from "./lib/ws";
 import {
+  MAX_FS_CALL_BYTES,
+  MAX_FS_RUN_BYTES,
   MAX_LOG_LINES,
   MAX_RESULT_CHARS,
   SANDBOX_CPU_MS,
@@ -117,6 +119,7 @@ console.log(`worker   ${origin}`);
 console.log(`thread   ${thread}`);
 console.log(`limits   cpuMs=${SANDBOX_CPU_MS}  wallMs=${SANDBOX_WALL_MS}  ` +
   `resultChars=${MAX_RESULT_CHARS}  logLines=${MAX_LOG_LINES}`);
+console.log(`         fsCallBytes=${MAX_FS_CALL_BYTES}  fsRunBytes=${MAX_FS_RUN_BYTES}`);
 console.log("");
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -304,6 +307,91 @@ check(
   "and the run itself still succeeded — too much output is not an error",
   noisy.run?.ok === true && noisy.run?.result === "done",
   `ok=${noisy.run?.ok} result=${JSON.stringify(noisy.run?.result)}`,
+);
+console.log("");
+
+// ───────────────────────────────────────────────────────────────────────────
+console.log("== the ctx.fs byte budget: per call, and per execution ==");
+
+const fsControl = await run(
+  "export default async (input, ctx) => {\n" +
+    "  await ctx.fs.write('/notes.txt', 'a small file');\n" +
+    "  const back = await ctx.fs.read('/notes.txt');\n" +
+    "  const spilled = await ctx.fs.write('/big.bin', 'y'.repeat(1048577));\n" +
+    "  return { back, spilledSize: spilled.size };\n" +
+    "};",
+);
+console.log(`   ${fsControl.ms} ms  ${JSON.stringify(fsControl.run?.result)}`);
+check(
+  "CONTROL: ordinary ctx.fs work is untouched, and a write large enough to reach R2 still succeeds",
+  fsControl.run?.ok === true &&
+    fsControl.run?.result?.back === "a small file" &&
+    fsControl.run?.result?.spilledSize === 1_048_577,
+  JSON.stringify(fsControl.run?.result ?? fsControl.run?.error?.message),
+);
+
+const oneBigWrite = await run(
+  `export default async (input, ctx) => {\n` +
+    `  try {\n` +
+    `    await ctx.fs.write('/huge.bin', 'z'.repeat(${MAX_FS_CALL_BYTES} + 1));\n` +
+    `    return { wrote: true };\n` +
+    `  } catch (err) {\n` +
+    `    return { wrote: false, message: String(err.message ?? err) };\n` +
+    `  }\n` +
+    `};`,
+);
+console.log(`   ${oneBigWrite.ms} ms  ${JSON.stringify(oneBigWrite.run?.result)}`);
+check(
+  `a single write over the ${MAX_FS_CALL_BYTES}-byte per-call cap is refused, with a message that says what to do`,
+  oneBigWrite.run?.result?.wrote === false &&
+    String(oneBigWrite.run?.result?.message).includes("Split it"),
+  JSON.stringify(oneBigWrite.run?.result?.message),
+);
+
+// The hole, and the bypass, in one probe. Every pass asks the loopback binding
+// for a BRAND NEW capability object before writing — which is exactly how a
+// budget owned by the capability rather than by the Durable Object would be
+// reset to zero on every iteration.
+const loop = await run(
+  "export default async () => {\n" +
+    "  const { env } = await import('cloudflare:workers');\n" +
+    "  const chunk = 'w'.repeat(2 * 1024 * 1024);\n" +
+    "  let writes = 0;\n" +
+    "  let refusal = null;\n" +
+    "  for (let i = 0; i < 200; i++) {\n" +
+    "    try {\n" +
+    "      const fresh = await env.host.capabilities();\n" +
+    "      await fresh.fs.write('/budget-' + i + '.bin', chunk);\n" +
+    "      writes++;\n" +
+    "    } catch (err) { refusal = String(err.message ?? err); break; }\n" +
+    "  }\n" +
+    "  return { writes, bytes: writes * 2 * 1024 * 1024, refusal };\n" +
+    "};",
+);
+console.log(`   ${loop.ms} ms  ${JSON.stringify(loop.run?.result)}`);
+check(
+  "a writing loop is stopped by the run budget rather than running until the wall clock",
+  loop.run?.result?.refusal !== null &&
+    loop.run?.result?.writes > 0 &&
+    loop.run?.result?.writes < 200,
+  `${loop.run?.result?.writes} writes, then: ${JSON.stringify(loop.run?.result?.refusal)}`,
+);
+check(
+  `ATTACK: a fresh capability object every pass did NOT refresh the allowance — total held at ${MAX_FS_RUN_BYTES} bytes`,
+  typeof loop.run?.result?.bytes === "number" &&
+    loop.run.result.bytes <= MAX_FS_RUN_BYTES,
+  `${loop.run?.result?.bytes} bytes written against a ${MAX_FS_RUN_BYTES}-byte budget, ` +
+    "each pass having called env.host.capabilities() again",
+);
+
+const afterBudget = await run(
+  "export default async (input, ctx) => await ctx.fs.write('/fresh.txt', 'a new run');",
+);
+console.log(`   ${afterBudget.ms} ms  ${JSON.stringify(afterBudget.run?.result)}`);
+check(
+  "CONTROL: the NEXT execution gets its own budget — the cap is per run, not per thread",
+  afterBudget.run?.ok === true && afterBudget.run?.result?.size === 9,
+  JSON.stringify(afterBudget.run?.result ?? afterBudget.run?.error?.message),
 );
 console.log("");
 

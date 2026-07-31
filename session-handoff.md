@@ -109,6 +109,12 @@ is gone.
 - **`failedAt: "load"` was wrong on every runaway** before this: the platform's
   error lands in the same `catch` as an unparseable module, so a model whose code
   had run for thirty-four seconds was told it could not be loaded.
+- **`ctx.fs` is bounded in bytes now**, per call and per execution. The budget is
+  owned by `AgentThread`, **not** by the capability, because
+  `env.host.capabilities()` is callable from sandbox code as often as it likes
+  and a per-capability budget would be reset by a loop asking for another one.
+  Measured deployed with exactly that attack: 16 writes, then refused at
+  33 554 432 bytes. Do not move the budget onto `SandboxFs`.
 
 ## Do not unpick
 
@@ -141,7 +147,17 @@ is gone.
     `RunLimit.enforcedBy` carries which fired so nothing reads as the stronger
     claim. Do not collapse them, and do not re-implement the wall clock by
     differencing `Date.now()` — see the trap below.
-11. **`run_js`'s `complete` is feat-012's `complete`, deliberately.** Same word,
+11. **The `ctx.fs` byte budget lives on `AgentThread`, not on `SandboxFs`.**
+    `env.host.capabilities()` is sandbox-callable and builds a fresh capability
+    every time, so a budget owned by the capability is reset by a loop that asks
+    for another one. Measured deployed with exactly that attack. `runSandbox`
+    owns the lifetime and resets it only when nothing else is in flight, so
+    concurrent runs share one allowance rather than each getting a fresh one.
+12. **`MAX_FS_CALL_BYTES` must stay above `SPILLOVER_THRESHOLD`.** feat-015's
+    isolation probe proves the tenant-prefixed R2 key by writing
+    `SPILLOVER_THRESHOLD + 1` bytes from inside the sandbox. Lowering the per-call
+    cap to 1 MiB or below deletes that evidence.
+13. **`run_js`'s `complete` is feat-012's `complete`, deliberately.** Same word,
     same rule (`truncated.length === 0`), same `INCOMPLETE RESULT:` prefix as
     feat-013's file tools. One convention in this repository for "you are looking
     at a subset of the truth", not two.
@@ -186,7 +202,7 @@ is gone.
 ## Deployed state
 
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, version
-`6a9f97c2-cde6-4d52-b14a-93ff69fb87be`. Every route except `/health` needs
+`9819222c-3790-495a-875f-393d1a03b7e2`. Every route except `/health` needs
 `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on the `/ws`
 upgrade only, the same secret offered as the subprotocol
 `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
@@ -208,7 +224,7 @@ They are not a ritual, and several spend model tokens.
 | `bun scripts/sandbox-probe.ts <host>` | no | you change the isolate harness |
 | `bun scripts/tool-check.ts <host>` | **yes** | you change the tool surface |
 | `bun scripts/code-check.ts <host>` | **yes** | you change `run_js` |
-| `bun scripts/limits-probe.ts <host>` | no | you change `src/exec-limits.ts` or the limit paths in `runCode` |
+| `bun scripts/limits-probe.ts <host>` | no | you change `src/exec-limits.ts`, the limit paths in `runCode`, or `SandboxFs` |
 | `bun scripts/ctx-fs-turn.ts <host>` | **yes** | the `run_js` description changes |
 | `scripts/resume-demo.ts`, `scripts/eviction-probe.ts` | resume-demo yes | you change the resume path |
 
@@ -227,13 +243,6 @@ and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 - **The demo recording is human-only work** and belongs to feat-021.
 - **Untested and stated as untested:** fan-out under hibernation, a large replay,
   concurrent writers on one path.
-- **`ctx.fs` is still unbounded in bytes.** feat-016 bounds time and output, not
-  storage: the liveness probe wrote 7 477 times in 20 s and nothing capped it.
-- **`scripts/code-check.ts` has one stale assertion** — `every isolate reported
-  an empty env` expects `[]`, but feat-015 deliberately put one loopback binding
-  there and `["host"]` is feat-015's own recorded requirement. It fails for a
-  reason that is not a defect. Left alone during feat-016 rather than quietly
-  edited; it belongs with feat-014's acceptance.
 
 **Token spend is tracked, not a risk.** feat-019's 90 runs per sweep against GLM
 do not gate anything — the z.ai coding plan is generous, so do not scope work

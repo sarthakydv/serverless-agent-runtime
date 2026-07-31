@@ -109,3 +109,45 @@ export const MAX_RESPONSE_BYTES = 512 * 1024;
  * `failedAt: "limit"`, and nothing claims a limit that did not fire.
  */
 export const CPU_LIMIT_MESSAGE = "Worker exceeded CPU time limit.";
+
+/**
+ * Most bytes one `ctx.fs.read` or one `ctx.fs.write` may move.
+ *
+ * 4 MiB, and the number is chosen against two fixed points rather than picked.
+ *
+ * **The floor.** It must stay above `SPILLOVER_THRESHOLD` (1 MiB, feat-009's
+ * measured ceiling halved and rounded down to a power of two), or sandbox code
+ * could no longer write a file large enough to reach R2 at all — and feat-015's
+ * isolation probe proves the tenant-prefixed R2 key by writing exactly
+ * `SPILLOVER_THRESHOLD + 1` bytes from inside the sandbox. A cap that broke that
+ * probe would have deleted an existing piece of evidence to add a new one.
+ *
+ * **The ceiling.** A Durable Object has 128 MB of memory, and this bounds a
+ * single string that is already materialised in it. 4 MiB is 3 % of that, so
+ * one call cannot be the thing that exhausts the object.
+ */
+export const MAX_FS_CALL_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Most bytes **all** `ctx.fs` calls in one execution may move, in either
+ * direction.
+ *
+ * {@link MAX_FS_CALL_BYTES} bounds one call and does not bound a loop, which is
+ * the hole this closes and the reason it is measured rather than assumed:
+ * feat-016's liveness probe wrote **7 477 times in 20 seconds** and nothing
+ * counted them. Reads and writes share the budget because the risk they carry is
+ * the same one — bytes crossing the sandbox boundary — and two separate budgets
+ * would be two numbers to justify instead of one.
+ *
+ * 32 MiB is generous against real code-mode work (reading some files,
+ * transforming, writing some back) and is a quarter of the Durable Object's
+ * memory. Against the probe's rate it is the bound that bites: 7 477 writes
+ * exhaust it at ~4.5 KB each.
+ *
+ * **It is per execution, and it is not refreshed by asking again.** The budget
+ * object is owned by the Durable Object, not by the capability stubs, precisely
+ * because `env.host.capabilities()` is callable from sandbox code as often as it
+ * likes — a budget living on a `SandboxFs` would be reset by calling for a
+ * second one. See `AgentThread.runSandbox`.
+ */
+export const MAX_FS_RUN_BYTES = 32 * 1024 * 1024;
