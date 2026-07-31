@@ -8,7 +8,9 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings",
     "tracker": "bun scripts/check-feature-list.ts feature_list.json --wip-max 1",
-    "decisions-index": "bun scripts/decisions-index.ts"
+    "decisions-index": "bun scripts/decisions-index.ts",
+    "evals": "bun evals/cli.ts",
+    "model-probe": "bun scripts/model-probe.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.6",

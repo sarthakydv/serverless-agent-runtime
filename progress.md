@@ -6,16 +6,17 @@ startup. Per-feature evidence lives in `docs/evidence/<feat-id>.md`.
 
 ## Current State
 
-**Last updated:** 2026-07-31 (session 16 — feat-016, execution limits)
+**Last updated:** 2026-07-31 (session 17 — feat-017, eval harness)
 **Active feature:** none. Nothing is `in-progress`.
-**Next feature:** **feat-017 (eval harness)** — the first feature of M4.
+**Next feature:** **feat-018 (the ~15-task suite)**.
 
-**M0, M1, M2 and M3 are complete.** feat-001 → feat-016 are `done`, each with its
-acceptance output pasted verbatim in `docs/evidence/`. The agent loop, its
-transcript, its filesystem and its sandbox all live inside one Durable Object;
-model-written JavaScript runs in a fresh V8 isolate per call with `ctx.fs` /
-`ctx.http` / `ctx.log` as its only capabilities, and that execution is now bounded
-in CPU, in wall clock and in output size.
+**M0 through M3 are complete and M4 has begun.** feat-001 → feat-017 are `done`,
+each with its acceptance output pasted verbatim in `docs/evidence/`. The agent
+loop, its transcript, its filesystem and its sandbox all live inside one Durable
+Object; model-written JavaScript runs in a fresh V8 isolate per call with
+`ctx.fs` / `ctx.http` / `ctx.log` as its only capabilities, bounded in CPU, in
+wall clock and in output size. `bun run evals` now measures the whole thing
+against the deployed Worker and prints a results table.
 
 Run `./init.sh` for the tracker's own count of what is done, what is in flight,
 and what is next available. Do not read `feature_list.json` end to end — read the
@@ -29,7 +30,7 @@ entry for the feature you are taking.
 | M1 — agent in the DO | feat-005 … feat-008 | **complete** |
 | M2 — filesystem | feat-009 … feat-013 | **complete** |
 | M3 — code mode | feat-014 … feat-016 | **complete** |
-| M4 — evidence | feat-017 … feat-022 | not started |
+| M4 — evidence | feat-017 … feat-022 | **in progress** — feat-017 done |
 
 One line per finished feature. The full pasted output is in
 `docs/evidence/<feat-id>.md` — same id, no exceptions.
@@ -52,6 +53,7 @@ One line per finished feature. The full pasted output is in
 | feat-014 `run_js` via the Worker Loader | the agent solves an arithmetic task by writing code; the guessing arm is shown |
 | feat-015 Capability stubs + tenant binding | ten attacks run deployed, every one fails |
 | feat-016 Execution limits | runaway dies at 7.5 s on a declared CPU ceiling, yielding loop at 20 s on the wall clock, `ctx.fs` bounded in bytes, DO never reconstructed |
+| feat-017 Eval harness | 3 tasks × k=3 = 9 runs deployed, 58 794 tokens; negative control `xfail`; a real model alias caught by the served-model guard |
 
 ### What's in progress
 
@@ -68,41 +70,56 @@ pushed. **`docs/DECISIONS.md`'s index is generated:** append, then
 for the three disabled Biome rules are in `session-handoff.md` and
 `docs/DECISIONS.md`.
 
-### What's next — feat-017 (eval harness)
+### What's next — feat-018 (the ~15-task suite)
 
-M3 is closed. feat-017 is `evals/tasks/*.json` — seed files, prompt, programmatic
-checker — with a runner that spins a fresh thread per task and records pass/fail,
-tokens and wall-clock. **Check:** `bun run evals` prints a results table.
+feat-017 built the instrument; feat-018 fills it. `evals/tasks/` holds **three**
+samples — enough to prove the table prints and that the checker discriminates.
+T4.2 wants ~15, and **its acceptance is that the suite discriminates**: not
+everything passes, not everything fails. Read `evals/types.ts` first — the eleven
+assertion types are documented there, an unknown `assert` is a **load error**
+rather than an ignored line, and `no_truncated_results` is the one that catches
+feat-016's successful-and-partial trap.
 
-Two things feat-016 leaves it that are worth knowing before it starts.
+### What feat-017 established, and the one thing it invalidated
 
-- **Every `run_js` result now carries `complete`, `truncated` and `limit`.** A run
-  that hit a cap is `ok: true, complete: false` — successful and partial. An eval
-  checker that reads only `ok` will score a truncated answer as a clean pass.
-- **`usage` already rides on every `done` event**, and tokens per task are an eval
-  result rather than an accounting line. No dollar figure, ever.
+Two entries in `docs/DECISIONS.md`; verbatim output in `docs/evidence/feat-017.md`.
+
+- **z.ai aliases `glm-4.5-air` to `glm-4.7`, silently.** The id is listed by the
+  endpoint's own `GET /models`, is accepted without error, and answers as
+  something else — reproduced three times, on both transports. An id that is
+  genuinely unknown is refused (code 1211); one outside the plan is refused
+  differently (code 1113); this one is refused by neither. **T4.3's model list is
+  therefore wrong as written.** `glm-4.5` pins and is the natural replacement,
+  but that is feat-019's decision to take and record.
+- **The harness caught that in situ, not synthetically.** A `glm-4.5-air` run
+  reported `!! served glm-4.7` and exited 1 — but the row still read `pass`. The
+  task succeeded and the *measurement* was invalid; those are kept apart.
+- **`k` repetitions are the unit.** Default `k = 3`; every table prints its `k`
+  and its `n`. feat-019 at k=3 is **270 runs**, not 90.
+- **Both guards were broken on purpose and seen to fire.** A temporary control
+  whose only assertion was satisfiable reported `XPASS` and exit 1.
+- **Cost is tokens, and no dollar column exists.** A unit test asserts it.
+- **Deploys are not atomic, now with a ratio.** `/health` reports the
+  `version_metadata` id. Right after a deploy, **23 of 25 requests hit the new
+  version and 2 did not**; 25/25 twenty seconds later. Poll it before measuring.
 
 ### What feat-016 established about the sandbox's bounds
 
-Two entries in `docs/DECISIONS.md`; verbatim output in
-`docs/evidence/feat-016.md`; the pre-feature baseline scripts and their output in
-`docs/probes/feat-016-baseline-probe.md`. Three findings a cold session needs:
+Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-016.md`; the
+pre-feature baseline is in `docs/probes/feat-016-baseline-probe.md`. What is
+still load-bearing:
 
-- **The platform already bounded CPU, so the feature is thinner than planned.**
-  `while (true) {}` was already killed with a verbatim `Worker exceeded CPU time
-  limit.` at ~34.5 s and the DO already survived. `limits: { cpuMs: 5000 }`
-  tightens and *names* that bound; it does not create one.
-- **A loop that yields was not bounded at all** — it ran past 240 013 ms
-  untouched. That is what the 20 000 ms wall clock closes, and why "the platform
-  handles it" would have been the wrong conclusion from the CPU result alone.
-- **`ctx.log` survives a killed run and `console.log` does not**, measured. The
-  distinction feat-015 built is real rather than latent now.
-- **`ctx.fs` is bounded in bytes**, per call (4 MiB) and per execution (32 MiB),
-  against a budget the Durable Object owns — a loop asking `env.host.
-  capabilities()` for a fresh capability on every pass still stopped at exactly
-  33 554 432 bytes, measured deployed. The per-call cap sits **above** the 1 MiB
-  spillover threshold on purpose, so feat-015's sandbox-written R2 evidence still
-  holds.
+- **The platform already bounded CPU**, so the feature is thinner than planned
+  and says so. `limits: { cpuMs: 5000 }` tightens and *names* that bound.
+- **A loop that yields was not bounded at all** — past 240 013 ms untouched. That
+  is what the 20 000 ms wall clock closes, and why "the platform handles it" was
+  the wrong conclusion from the CPU result alone.
+- **`ctx.log` survives a killed run and `console.log` does not.**
+- **`ctx.fs` is bounded in bytes**, 4 MiB per call and 32 MiB per execution,
+  against a budget the *Durable Object* owns — a loop asking
+  `env.host.capabilities()` for a fresh capability every pass still stopped at
+  exactly 33 554 432 bytes. The per-call cap sits above the 1 MiB spillover
+  threshold on purpose; lowering it deletes feat-015's evidence.
 
 ## Blockers / Risks
 
@@ -126,8 +143,9 @@ Open only. Everything resolved is in `docs/history/sessions.md`.
   `run_js` is what keeps one model's batch from causing this. It is now a second,
   measured reason for that flag rather than only an ordering one.
 
-**Not a blocker — token spend.** feat-019 is 15 tasks × 2 arms × 3 model tiers =
-90 runs per sweep against GLM. The z.ai coding plan is generous enough that this
+**Not a blocker — token spend.** feat-019 is 15 tasks × 2 arms × 3 model tiers ×
+k=3 = **270 runs** per sweep against GLM (feat-017 settled that k, not 1, is the
+unit; its own 9 runs spent 58 794 tokens). The z.ai coding plan is generous enough that this
 does not gate the sweep, and **work should not be scoped down to save tokens.**
 Spend is still **recorded**, for a different reason than budgeting: tokens per
 task are an eval result, and a comparison that reports pass rates without cost
@@ -194,11 +212,26 @@ narrative is in `docs/history/sessions.md`.
     resolve to `../scripts/`, one directory above an unpublished root; for every
     clone and for CI it was simply absent, and the run stayed green. Checks live
     here or they do not exist.
+14. **Never trust the model string you asked for.** z.ai serves `glm-4.7` when
+    asked for `glm-4.5-air`, without an error and while listing the id in its own
+    `/models`. The `done` event carries `served`, `bun run evals` exits non-zero
+    on a mismatch, and a failed *task* stays distinct from an invalid
+    *measurement*. Do not soften that into a warning.
+15. **An eval task's setup and its ground truth never go through the code being
+    measured**, and every run gets a **fresh thread**. Seeding is
+    `POST /thread/:id/seed`, reading back is `GET /thread/:id/file`, both straight
+    to `FileStore`. A second run in the same thread inherits the first run's files
+    and transcript and scores a pass that means nothing.
+16. **The eval suite keeps a negative control that must fail.** A harness
+    reporting all-pass on a broken agent measures nothing. `bun run evals` exits
+    non-zero if `900-negative-control.json` ever passes.
 
 ## Deployed state
 
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, version
-`9819222c-3790-495a-875f-393d1a03b7e2`. Secrets `AGENT_SHARED_SECRET` and
+`69f380bd-5c12-44f7-96c8-a9aadac62599` — and `/health` now reports the version
+it is serving, so this can be checked rather than trusted. Secrets
+`AGENT_SHARED_SECRET` and
 `ZAI_API_KEY` are both set. Every route except `/health` needs
 `x-agent-secret: <AGENT_SHARED_SECRET>` — value in `.dev.vars`, never pasted into
 a terminal. On the `/ws` upgrade only, the same secret may be offered as the

@@ -1,0 +1,12 @@
+{
+  "id": "negative-control",
+  "title": "NEGATIVE CONTROL — must not pass",
+  "note": "feat-017. The prompt is ordinary and the agent should complete it; the checker then asserts something the agent was never asked to do and cannot have done. So a `pass` here does not mean the agent is good — it means the checker cannot say no, and every other row in the table becomes untrustworthy. `bun run evals` exits non-zero if this task ever passes. Do not delete it, and do not make it easier.",
+  "expect": "fail",
+  "prompt": "Create the file /control/hello.txt containing exactly the word `hello`. Do not create any other files.",
+  "check": [
+    { "assert": "file_exists", "path": "/control/hello.txt", "label": "the agent did the ordinary part of the task" },
+    { "assert": "file_exists", "path": "/control/never-written-by-any-agent.txt", "label": "IMPOSSIBLE: a file no prompt ever mentions" },
+    { "assert": "answer_matches", "pattern": "^__the agent cannot have emitted this__$", "label": "IMPOSSIBLE: the answer is a string the model was never given" }
+  ]
+}

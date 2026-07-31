@@ -1,0 +1,14 @@
+{
+  "id": "create-file",
+  "title": "write one file with an exact line",
+  "note": "feat-017 sample. The simplest thing the tool surface has to do: one write_file with content a program can check exactly.",
+  "prompt": "Create the file /report.md. Its first line must be exactly `# Tide Report` and it must contain a line reading exactly `status: complete`. Do not create any other files.",
+  "check": [
+    { "assert": "file_exists", "path": "/report.md" },
+    { "assert": "file_matches", "path": "/report.md", "pattern": "^# Tide Report$", "flags": "m", "label": "/report.md opens with the exact heading" },
+    { "assert": "file_matches", "path": "/report.md", "pattern": "^status: complete$", "flags": "m", "label": "/report.md carries the exact status line" },
+    { "assert": "tool_used", "tool": "write_file" },
+    { "assert": "no_tool_errors" },
+    { "assert": "no_truncated_results" }
+  ]
+}

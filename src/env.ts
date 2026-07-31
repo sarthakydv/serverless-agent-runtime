@@ -25,4 +25,16 @@ export interface Env {
    * refuses traffic instead of serving it.
    */
   AGENT_SHARED_SECRET?: string;
+  /**
+   * The deployment version serving this request, from Cloudflare's
+   * `version_metadata` binding (feat-017). Reported on `/health` so a result
+   * can name the code that produced it, and so a deploy can be waited on by
+   * polling for the id rather than by guessing at the propagation window.
+   *
+   * Optional on purpose: `wrangler dev` supplies it, but a stale local state
+   * directory or an older wrangler may not, and `/health` should degrade to
+   * `null` rather than throw. A missing version is a fact the harness records,
+   * not a reason to refuse to run.
+   */
+  CF_VERSION_METADATA?: { id: string; tag?: string; timestamp?: string };
 }

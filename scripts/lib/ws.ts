@@ -57,7 +57,10 @@ export class RawWebSocket {
 
   private readonly t0 = performance.now();
   private socket: BunSocket | undefined;
-  private buffer = new Uint8Array(0);
+  // `ArrayBufferLike` rather than the default `ArrayBuffer`: Bun hands the
+  // socket's chunks over with that wider backing type, and narrowing here would
+  // only move the mismatch to the assignment below.
+  private buffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
   private upgraded = false;
   private closed = false;
   private closeCode: number | null = null;
@@ -192,7 +195,9 @@ export class RawWebSocket {
       port,
       tls,
       socket: {
-        open: (s: BunSocket) => s.write(request + "\r\n\r\n"),
+        open: (s: BunSocket) => {
+          s.write(request + "\r\n\r\n");
+        },
         data: (s: BunSocket, chunk: Uint8Array) => {
           this.buffer = concat(this.buffer, chunk);
           if (!this.upgraded) {
@@ -385,25 +390,31 @@ function encodeMasked(opcode: number, payload: Uint8Array): Uint8Array {
 }
 
 /**
- * The shared secret, from the environment or `.dev.vars`.
+ * One value out of the environment or `.dev.vars`.
  *
  * **Never from argv.** Command lines are visible to every process on the
- * machine, and this secret has already been rotated once for being printed
+ * machine, and one secret here has already been rotated once for being printed
  * somewhere it could be read.
  */
-export async function readSharedSecret(): Promise<string> {
-  if (process.env.AGENT_SHARED_SECRET) return process.env.AGENT_SHARED_SECRET;
+export async function readDevVar(name: string): Promise<string> {
+  const fromEnv = process.env[name];
+  if (fromEnv) return fromEnv;
   try {
     const text = await Bun.file(".dev.vars").text();
     for (const raw of text.split("\n")) {
       const line = raw.trim();
-      if (!line.startsWith("AGENT_SHARED_SECRET=")) continue;
-      return line.slice("AGENT_SHARED_SECRET=".length).replace(/^"|"$/g, "");
+      if (!line.startsWith(`${name}=`)) continue;
+      return line.slice(name.length + 1).replace(/^"|"$/g, "");
     }
   } catch {
     // No .dev.vars. Fall through to the error below.
   }
-  throw new Error("AGENT_SHARED_SECRET not found in the environment or .dev.vars");
+  throw new Error(`${name} not found in the environment or .dev.vars`);
+}
+
+/** The shared secret that gates every route but `/health`. */
+export function readSharedSecret(): Promise<string> {
+  return readDevVar("AGENT_SHARED_SECRET");
 }
 
 export const sleep = (ms: number): Promise<void> =>

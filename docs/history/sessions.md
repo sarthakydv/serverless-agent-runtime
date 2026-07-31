@@ -2197,3 +2197,123 @@ prefixing the CSV with a single space, 2 035 stored against 2 034 generated — 
 the one feat-014's own evidence file calls *"the check working"*, because ground
 truth is deliberately taken from the STORED content and all three answers still
 matched. A cold session that "fixes" that one has broken the check.
+
+# Session 17 — feat-017, the eval harness
+
+The instrument that produces feat-019. Four things were built in from the start
+because retrofitting any of them would have invalidated every number taken before
+the change, and one of the four turned up a result that invalidates part of the
+plan.
+
+## The probe that ran before a line of the harness was written
+
+feat-019's table has one row per model. So the first question was not "how do I
+run a task" but "does the provider serve the model I ask for". `scripts/model-probe.ts`
+POSTs to z.ai directly — outside the Worker, outside pi, deliberately, because a
+probe routed through our own code cannot separate "z.ai aliased it" from "we
+mislabelled it".
+
+**`glm-4.5-air` answers as `glm-4.7`.** Reproduced three times, on both the
+streaming and the non-streaming paths. It is an alias rather than a fallback for
+an unrecognised id, and three controls establish that: the endpoint's own
+`GET /models` *lists* `glm-4.5-air`; a genuinely unknown id is refused with code
+1211 (`Unknown Model`); an id outside the plan is refused with code 1113
+(`Insufficient balance`). `glm-4.5-air` is refused by neither — it passes
+validation and is then answered by something else.
+
+That makes T4.3's model list wrong as written. Two of its three tiers pin.
+`glm-4.5` pins and is the obvious replacement, but choosing it belongs to
+feat-019, so it was recorded as a decision to revisit rather than quietly
+substituted.
+
+The finding also shaped the implementation. pi-ai populates
+`AssistantMessage.responseModel` **only when the provider's `model` differs from
+the requested id**, so an absent `responseModel` has to be read as "the id was
+echoed". That reading is only sound because the probe measured that z.ai sends
+the field on every chunk. Reading it out of pi's source would have been a
+documented premise; this is a measured one.
+
+## Keeping "the task failed" apart from "the measurement is invalid"
+
+The most useful thing the harness does is a distinction rather than a check.
+Running `create-file` against `glm-4.5-air` produced a row that reads `pass` —
+because the task *did* succeed — above a block that reads `!! MODEL MISMATCH`,
+and an exit status of 1. Collapsing those two into one verdict would have been
+the easy design and the wrong one: a mismatched run is not a failed task, and
+scoring it as one would put a false red in feat-019's table just as surely as
+ignoring it would put a false green.
+
+That was not a synthetic test. The alias is real, and the guard caught it in
+situ on the first attempt.
+
+## Both guards broken on purpose
+
+Per the rule the harness itself is held to, neither guard is trusted until it has
+been seen to fire.
+
+- A temporary task with `expect: "fail"` whose only assertion the agent trivially
+  satisfies produced `XPASS`, `!! NEGATIVE CONTROL PASSED — the checker could not
+  say no`, exit 1. The file was deleted afterwards.
+- The model guard fired on the `glm-4.5-air` run above.
+
+The real negative control is more interesting than a task that just fails: its
+three assertions discriminate *within one run*. `ok the agent did the ordinary
+part of the task` sits above two `FAIL IMPOSSIBLE:` lines. So it demonstrates
+that the checker says yes to what happened and no to what did not, in the same
+breath, rather than merely that some task can be made to fail.
+
+## Decisions that will look arbitrary later, and are not
+
+- **`k = 3` by default.** At `k = 1` a feat-019 cell is 15 Bernoulli trials, and
+  the project's claim is a difference of a task or two between arms. The cost is
+  stated rather than hidden: the sweep is 270 runs, not 90.
+- **A fresh thread per *run*.** The Durable Object *is* the state — conversation,
+  filesystem and sandbox budget together — so per-task threads would have let run
+  2 start with run 1's files already written.
+- **Seeding through `FileStore`, not through `run_js`.** A task's starting state
+  and its ground truth must not be produced by the code being measured. Seeding
+  through the sandbox would have made a sandbox regression present as every task
+  failing its checker.
+- **The checker is data, and no model grades anything.** An LLM judge would make
+  the harness's output depend on the thing it measures, and feat-019 measures
+  models.
+- **`no_truncated_results` is a separate assertion from `no_tool_errors`.** This
+  is feat-016's trap paid forward: a `run_js` that hit an output cap is
+  `ok: true, complete: false`, successful and partial at once. Three unit tests
+  pin it — `no_tool_errors` *passes* a truncated run, `no_truncated_results`
+  catches it, and a tool with no notion of truncation is not treated as cut.
+- **An unknown `assert` is a load error.** A checker that silently asserts less
+  than its author wrote presents as a task that always passes — the exact failure
+  the negative control exists to catch, arriving through the back door.
+
+## Two things measured on the way
+
+**Deploys are not atomic, and now there is a ratio.** A `version_metadata`
+binding was added so `/health` reports the version serving the request. Right
+after deploying `69f380bd`, 23 of 25 `/health` requests returned the new version
+and 2 did not; a poll twenty seconds later returned 25/25. The trap was already
+recorded qualitatively — this is the first time it carries a number, and it is
+why the eval run waited for a clean 25/25 rather than one successful probe.
+
+**Concurrency is per model and one tier is 1.** z.ai publishes 5 / 1 / 10 for the
+three tiers. The runner pools to the published limit and says in the code that
+these are published rather than measured. The consequence is worth stating before
+the sweep rather than during it: at glm-4.7's limit of 1 the runner is sequential
+whatever it is asked for, so that arm costs the sum of its turns — about 7.8 s
+per run here.
+
+## An hour lost to a `$` in a string
+
+`String.prototype.replace` treats `` $` `` in the *replacement string* as "splice
+in everything before the match". A patch script editing `progress.md` contained
+the literal text "no `$` appears in the table" in its replacement, and the file
+grew by eighty lines instead of shrinking. Reverted and redone with a function
+replacer, which is literal. Nothing shipped from it; noted because the failure
+looks like a duplicated edit rather than like a substitution bug.
+
+## What this deliberately did not build
+
+The task suite is feat-018 — three samples here, enough to prove the table prints
+and the checker discriminates. The `run_js`-only arm is feat-019's;
+`SuiteResult.arm` records `"tools"` on every run taken now so results predating
+the second arm are not ambiguous once it exists.

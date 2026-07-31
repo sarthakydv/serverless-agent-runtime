@@ -10,13 +10,14 @@ A coding agent that runs entirely in a Cloudflare Durable Object — no VM, no
 container — with a SQLite+R2 filesystem and model-written JS in per-request
 isolates instead of bash.
 
-**M0, M1, M2 and M3 are complete.** feat-001 → feat-016 are `done`. The agent
-loop runs in the DO, the conversation persists in its SQLite and survives both a
-restart and a real eviction, the filesystem routes inline or to R2 on a measured
-threshold, glob and grep are hand-written, seven file tools plus `run_js` are
-exposed to the model, the sandbox reaches the host only through `ctx.fs` /
-`ctx.http` / `ctx.log` with the tenant id bound at DO construction, and every
-execution is bounded in CPU, in wall clock and in output size.
+**M0 through M3 are complete; M4 has begun.** feat-001 → feat-017 are `done`.
+The agent loop runs in the DO, the conversation persists in its SQLite and
+survives both a restart and a real eviction, the filesystem routes inline or to
+R2 on a measured threshold, glob and grep are hand-written, seven file tools plus
+`run_js` are exposed to the model, the sandbox reaches the host only through
+`ctx.fs` / `ctx.http` / `ctx.log` with the tenant id bound at DO construction,
+and every execution is bounded in CPU, in wall clock and in output size.
+`bun run evals` measures all of it against the deployed Worker.
 
 **Branch:** `main`, committed. **Nothing is `in-progress`.**
 
@@ -40,7 +41,8 @@ execution is bounded in CPU, in wall clock and in output size.
 | feat-014 `run_js` through the Worker Loader | **done** | `docs/evidence/feat-014.md` |
 | feat-015 Capability stubs + tenant binding | **done** | `docs/evidence/feat-015.md` |
 | feat-016 Execution limits | **done** | `docs/evidence/feat-016.md` |
-| **feat-017 Eval harness** | **next** | — |
+| feat-017 Eval harness | **done** | `docs/evidence/feat-017.md` |
+| **feat-018 Eval task suite** | **next** | — |
 
 ## Startup
 
@@ -71,50 +73,57 @@ fail before being restored — feat-016's new gates included.
 - **`.github/workflows/ci.yml` exists and has never run** — nothing is pushed.
 - **Everything the harness needs is inside this repo.** Do not reach outside it.
 
-## Recommended next step — feat-017 (eval harness)
+## Recommended next step — feat-018 (the ~15-task suite)
 
-M3 is closed and M4 begins. `evals/tasks/*.json`: seed files, prompt,
-programmatic checker; a runner that spins a fresh thread per task and records
-pass/fail, tokens and wall-clock. **Check:** `bun run evals` prints a results
-table.
+feat-017 built the instrument; feat-018 fills it. `evals/tasks/` holds **three**
+samples today. T4.2 wants ~15 covering file creation, multi-file edit,
+search-then-edit, computation, R2-sized data, and recovery from the agent's own
+error. **Its acceptance is that the suite discriminates** — not everything
+passes, not everything fails. A suite where everything passes measures nothing.
 
-**One thing feat-016 hands it that a checker can get wrong.** Every `run_js`
-result now carries `complete`, `truncated` and `limit`. A run that hit an output
-cap is `ok: true, complete: false` — successful *and* partial. A checker reading
-only `ok` scores a truncated answer as a clean pass. `usage` already rides on
-every `done` event; tokens per task are an eval result, not an accounting line,
-and there is no dollar figure.
+Read `evals/types.ts` before writing a task. The eleven assertion types are
+documented there; an unknown `assert` is a **load error**, not an ignored line,
+because a checker that silently asserts less than its author wrote presents as a
+task that always passes.
 
-## What feat-016 measured, and what it deliberately does not claim
+## What feat-017 measured, and the one thing it invalidated
 
-Two entries in `docs/DECISIONS.md`, verbatim output in
-`docs/evidence/feat-016.md`, and the pre-feature baseline scripts preserved in
-`docs/probes/feat-016-baseline-probe.md` because the deployment they ran against
-is gone.
+Two entries in `docs/DECISIONS.md`, verbatim output in `docs/evidence/feat-017.md`.
 
-- **The sandbox was never unbounded.** Cloudflare already killed
-  `while (true) {}` with a verbatim `Worker exceeded CPU time limit.` at ~34.5 s
-  and the DO already survived it. `limits: { cpuMs: 5000 }` tightens and names
-  that bound rather than creating one — the feature is thinner than planned and
-  says so instead of adding a layer to look thorough.
-- **A loop that yields was not bounded at all**: it ran past 240 013 ms
-  untouched. That gap is what `SANDBOX_WALL_MS = 20 000` closes. Without the
-  second measurement the first supports the wrong conclusion.
-- **"Terminated, not abandoned" is a claim about effect, and is stated as one.**
-  The sandbox wrote a counter on every pass; after the deadline fired it read
-  `7477`, and twenty seconds later still `7477`. That proves the isolate stopped
-  affecting the system. It does **not** prove V8 reclaimed it — not observable
-  from the caller, not claimed. It need not be: `cpuMs` bounds the isolate's CPU
-  independently, so the worst an abandoned isolate reaches is 5 000 ms.
-- **`failedAt: "load"` was wrong on every runaway** before this: the platform's
-  error lands in the same `catch` as an unparseable module, so a model whose code
-  had run for thirty-four seconds was told it could not be loaded.
-- **`ctx.fs` is bounded in bytes now**, per call and per execution. The budget is
-  owned by `AgentThread`, **not** by the capability, because
-  `env.host.capabilities()` is callable from sandbox code as often as it likes
-  and a per-capability budget would be reset by a loop asking for another one.
-  Measured deployed with exactly that attack: 16 writes, then refused at
-  33 554 432 bytes. Do not move the budget onto `SandboxFs`.
+**`bun run evals` works and is honest about what it is a table of.** 3 tasks ×
+k=3 = 9 runs against deployed `69f380bd-5c12-44f7-96c8-a9aadac62599`, 70.2 s
+wall, 58 794 tokens, both scored tasks 3/3, negative control 0/3 (`xfail`),
+exit 0.
+
+- **z.ai aliases `glm-4.5-air` to `glm-4.7`, silently — so T4.3's model list is
+  wrong as written.** The id is listed by the endpoint's own `GET /models`, is
+  accepted without error, and answers as something else. Reproduced three times,
+  on both transports. An id that is genuinely unknown is refused with code 1211;
+  one outside the plan with code 1113; this one with neither. **`glm-4.5` pins**
+  and is the natural replacement, but choosing it is feat-019's decision to take
+  and record, not something to do quietly here.
+- **The harness reads the served model back on every run and fails loudly.**
+  `WireEvent`'s `done` carries `ServedModel { requested, served[], pinned }`,
+  collected per assistant message. Proven in situ: a `glm-4.5-air` run printed
+  `!! served glm-4.7` and exited 1. **The row still read `pass`** — the task
+  succeeded and the *measurement* was invalid, and the harness keeps those apart.
+  pi-ai sets `responseModel` only on a mismatch, so "absent means echoed" is safe
+  only because `scripts/model-probe.ts` measured that z.ai sends the field at all.
+- **`k` repetitions are the unit of measurement, not single runs.** Default
+  `k = 3`, `--k` overrides, every table prints its `k` and its `n`. **feat-019 at
+  k=3 is 270 runs, not 90.**
+- **Concurrency is per model and one tier is 1.** `MODEL_CONCURRENCY` holds
+  z.ai's **published** limits — 5 / 1 / 10 — and says in the code that they are
+  published rather than measured. At glm-4.7's limit of 1 the runner is
+  sequential whatever it is asked for, so that arm costs the *sum* of its turns:
+  ~7.8 s per run here, so ~12 minutes of provider time per 90-run arm on that
+  tier alone.
+- **Cost is tokens.** No dollar column, no computed estimate; a unit test asserts
+  no `$` appears in the table. Unchanged from the standing decision.
+- **Deploys are not atomic, now with a ratio.** `/health` reports the
+  `version_metadata` id (new binding). Right after deploying, **23 of 25 requests
+  returned the new version and 2 did not**; 25/25 twenty seconds later. The eval
+  run was gated on a clean 25/25.
 
 ## Do not unpick
 
@@ -161,6 +170,25 @@ is gone.
     same rule (`truncated.length === 0`), same `INCOMPLETE RESULT:` prefix as
     feat-013's file tools. One convention in this repository for "you are looking
     at a subset of the truth", not two.
+14. **The served model is read back, and a mismatch is an error rather than a
+    note.** A measured alias already exists on this provider. Do not soften
+    `bun run evals`'s non-zero exit into a warning, and do not merge "the task
+    failed" with "the measurement is invalid" — the alias run passed its checker.
+15. **A fresh thread per eval *run*, not per task.** The Durable Object *is* the
+    state, so a second run in the same thread starts with the first run's files
+    written and its transcript in context. Thread ids are
+    `eval-<task>-r<n>-<stamp>`; a unit test asserts the three dimensions cannot
+    collide.
+16. **Seeding and reading back never go through the sandbox.**
+    `POST /thread/:id/seed` and `GET /thread/:id/file` touch `FileStore` directly.
+    Seeding via `run_js` would make a sandbox regression present as every task
+    failing its checker rather than as a broken setup.
+17. **`900-negative-control.json` stays, and does not get easier.** `bun run
+    evals` exits non-zero if it ever passes. Both that guard and the model guard
+    were broken on purpose and watched to fire.
+18. **`bun run evals` refuses `localhost` outright.** An eval run is nothing but
+    evidence, and this repo measured the same SSE stream at 15 483 B locally
+    against 201 B deployed.
 
 ## Traps carried forward
 
@@ -202,7 +230,9 @@ is gone.
 ## Deployed state
 
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, version
-`9819222c-3790-495a-875f-393d1a03b7e2`. Every route except `/health` needs
+`69f380bd-5c12-44f7-96c8-a9aadac62599`. **`/health` now reports the version it is
+serving** — poll it after a deploy instead of guessing at the propagation
+window. Every route except `/health` needs
 `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on the `/ws`
 upgrade only, the same secret offered as the subprotocol
 `agent-secret.<base64url(secret)>`, because a browser cannot set a header.
@@ -226,6 +256,8 @@ They are not a ritual, and several spend model tokens.
 | `bun scripts/code-check.ts <host>` | **yes** | you change `run_js` |
 | `bun scripts/limits-probe.ts <host>` | no | you change `src/exec-limits.ts`, the limit paths in `runCode`, or `SandboxFs` |
 | `bun scripts/ctx-fs-turn.ts <host>` | **yes** | the `run_js` description changes |
+| `bun run evals` | **yes** | you change `evals/`, the tool surface, or the DO's turn |
+| `bun scripts/model-probe.ts` | **yes**, a few | before any sweep, and whenever a model id changes |
 | `scripts/resume-demo.ts`, `scripts/eviction-probe.ts` | resume-demo yes | you change the resume path |
 
 `scripts/isolation-probe.ts` exits non-zero if any attack succeeds.
@@ -244,9 +276,11 @@ and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 - **Untested and stated as untested:** fan-out under hibernation, a large replay,
   concurrent writers on one path.
 
-**Token spend is tracked, not a risk.** feat-019's 90 runs per sweep against GLM
-do not gate anything — the z.ai coding plan is generous, so do not scope work
+**Token spend is tracked, not a risk.** feat-019's **270** runs per sweep against
+GLM (15 tasks × 2 arms × 3 tiers × k=3 — feat-017 settled that k, not 1, is the
+unit) do not gate anything — the z.ai coding plan is generous, so do not scope work
 down to save tokens. Keep **recording** spend anyway: tokens per task are an eval
-result, not an accounting line, and feat-017's runner is where it lands. `usage`
-already rides on every `done` event. No dollar figure — the coding plan publishes
-no per-token rates, and a zero would read as a measured zero.
+result, not an accounting line, and feat-017's runner is where it lands. feat-017's
+runner is where it lands, and its own 9 runs cost 58 794 tokens. No dollar figure
+— the coding plan publishes no per-token rates, and a zero would read as a
+measured zero.

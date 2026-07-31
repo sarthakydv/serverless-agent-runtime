@@ -186,9 +186,9 @@
         "feat-015",
         "feat-016"
       ],
-      "status": "not-started",
+      "status": "done",
       "verification": "bun run evals prints a results table with pass/fail, tokens, wall-clock and cost per task.",
-      "evidence": ""
+      "evidence": "DONE — `bun run evals --k 3 --detail` printed a real table against deployed 69f380bd: 3 tasks × k=3 = 9 runs, 58 794 tokens, 70.2 s; both scored tasks 3/3, negative control 0/3 (xfail), every run served the model requested, exit 0. Both guards broken on purpose and seen to fire. Full output: docs/evidence/feat-017.md"
     },
     {
       "id": "feat-018",

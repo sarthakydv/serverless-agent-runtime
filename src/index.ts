@@ -47,7 +47,15 @@ export default {
 
     switch (route.kind) {
       case "health":
-        return json({ ok: true });
+        // `version` is what feat-017's results are stamped with, and what a
+        // deploy is waited on by. Still unauthenticated: a version id names a
+        // deployment, it does not grant anything, and every route that spends
+        // money or tokens stays gated.
+        return json({
+          ok: true,
+          version: env.CF_VERSION_METADATA?.id ?? null,
+          deployedAt: env.CF_VERSION_METADATA?.timestamp ?? null,
+        });
 
       case "thread": {
         const stub = env.AGENT_THREAD.get(
@@ -147,6 +155,66 @@ export default {
           });
         }
 
+        // feat-017's seed files. POST {"files":[{"path","base64"}]}. Content is
+        // base64 because a seed file is bytes, not necessarily text.
+        if (route.action === "seed") {
+          if (request.method !== "POST") {
+            return json({ error: "this route requires POST" }, 405);
+          }
+          let body: unknown;
+          try {
+            body = await request.json();
+          } catch {
+            return json({ error: "body must be JSON" }, 400);
+          }
+          const { files } = (body ?? {}) as { files?: unknown };
+          if (!Array.isArray(files)) {
+            return json({ error: "`files` must be an array" }, 400);
+          }
+          for (const file of files) {
+            const { path, base64 } = (file ?? {}) as Record<string, unknown>;
+            if (typeof path !== "string" || typeof base64 !== "string") {
+              return json(
+                { error: "each file needs a string `path` and a string `base64`" },
+                400,
+              );
+            }
+          }
+          try {
+            return json({
+              thread: route.threadId,
+              seed: await stub.seedFiles(
+                files as { path: string; base64: string }[],
+              ),
+            });
+          } catch (err) {
+            // A seed that the filesystem refuses — a path over the cap, a blob
+            // over the row ceiling — is reported as a 400 rather than a 500.
+            // The task is malformed, and a harness that could not tell those
+            // apart would score it as an agent failure.
+            return json(
+              { error: err instanceof Error ? err.message : String(err) },
+              400,
+            );
+          }
+        }
+
+        // The read half: one file's bytes, for an eval checker.
+        if (route.action === "file") {
+          const path = url.searchParams.get("path");
+          if (path === null || path.length === 0) {
+            return json({ error: "`path` is required" }, 400);
+          }
+          try {
+            return json({ thread: route.threadId, file: await stub.readFile(path) });
+          } catch (err) {
+            return json(
+              { error: err instanceof Error ? err.message : String(err) },
+              400,
+            );
+          }
+        }
+
         const count =
           route.action === "bump" ? await stub.bump() : await stub.count();
         return json({
@@ -166,6 +234,8 @@ export default {
               "/thread/:id/r2",
               "/thread/:id/(fs|files|tools)",
               "POST /thread/:id/run",
+              "POST /thread/:id/seed",
+              "/thread/:id/file?path=<path>",
               "/thread/:id/events?since=<seq>",
               "WebSocket /thread/:id/ws",
             ],

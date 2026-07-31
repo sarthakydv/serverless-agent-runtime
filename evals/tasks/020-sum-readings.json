@@ -1,0 +1,35 @@
+{
+  "id": "sum-readings",
+  "title": "sum a filtered column, exactly",
+  "note": "feat-017 sample. Sixty rows and a filter: the answer is not guessable and a model that eyeballs it gets it wrong, so this is the task that needs computation rather than prose. Ground truth 31876 was computed outside the harness.",
+  "prompt": "The file /data/readings.csv has a header row and then sixty rows of `station,depth_cm,flag`. Add up the depth_cm values of every row whose flag is exactly `ok`, ignoring rows flagged `suspect`. Write the total to /data/total.txt as a bare integer with no other characters, no units and no trailing newline text. Then reply with that integer.",
+  "seed": [
+    {
+      "path": "/data/readings.csv",
+      "text": "station,depth_cm,flag\nalder-00,788,ok\nbirch-01,720,ok\ncedar-02,984,ok\ndogwood-03,972,suspect\nelm-04,556,ok\nfir-05,904,ok\ngorse-06,812,ok\nhazel-07,604,ok\nivy-08,696,ok\njuniper-09,952,ok\nkelp-10,564,suspect\nlarch-11,752,ok\nmaple-12,800,ok\nnettle-13,740,ok\noak-14,796,ok\npine-15,416,ok\nquince-16,972,ok\nrowan-17,472,suspect\nsedge-18,484,ok\nthistle-19,492,ok\nalder-20,852,ok\nbirch-21,784,ok\ncedar-22,572,ok\ndogwood-23,796,ok\nelm-24,828,suspect\nfir-25,276,ok\ngorse-26,428,ok\nhazel-27,568,ok\nivy-28,820,ok\njuniper-29,244,ok\nkelp-30,884,ok\nlarch-31,720,suspect\nmaple-32,988,ok\nnettle-33,756,ok\noak-34,308,ok\npine-35,708,ok\nquince-36,168,ok\nrowan-37,352,ok\nsedge-38,208,suspect\nthistle-39,232,ok\nalder-40,888,ok\nbirch-41,864,ok\ncedar-42,264,ok\ndogwood-43,212,ok\nelm-44,504,ok\nfir-45,828,suspect\ngorse-46,892,ok\nhazel-47,360,ok\nivy-48,392,ok\njuniper-49,168,ok\nkelp-50,860,ok\nlarch-51,180,ok\nmaple-52,652,suspect\nnettle-53,776,ok\noak-54,512,ok\npine-55,520,ok\nquince-56,960,ok\nrowan-57,852,ok\nsedge-58,468,ok\nthistle-59,356,suspect\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_exists",
+      "path": "/data/total.txt"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/data/total.txt",
+      "pattern": "^\\s*31876\\s*$",
+      "label": "/data/total.txt holds exactly 31876"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "31876",
+      "label": "the final answer states 31876"
+    },
+    {
+      "assert": "no_tool_errors"
+    },
+    {
+      "assert": "no_truncated_results"
+    }
+  ]
+}

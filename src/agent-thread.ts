@@ -35,10 +35,14 @@ import {
   type TranscriptWrite,
 } from "./transcript";
 import {
+  addServed,
   addUsage,
+  emptyServedModel,
   emptyTurnUsage,
   encodeFrame,
+  servedModelOf,
   type InstanceInfo,
+  type ServedModel,
   type SocketEvent,
   type StreamedEvent,
   type TurnUsage,
@@ -297,6 +301,51 @@ export class AgentThread extends DurableObject<Env> {
    */
   files(): FileStat[] {
     return this.fs.stats();
+  }
+
+  /**
+   * Put files into this thread's filesystem with no model and no sandbox in the
+   * path — feat-017's seed files.
+   *
+   * It writes through `FileStore` directly, for the same reason {@link files}
+   * reads that way: an eval task's starting state must not be produced by the
+   * code the task is measuring. Seeding through `run_js` would work, but it
+   * would make every task's setup depend on the sandbox, so a sandbox
+   * regression would present as every task failing its checker rather than as a
+   * broken setup — and a task that could not be seeded would be scored as a task
+   * the agent got wrong.
+   *
+   * Content is base64 so a seed file can hold bytes that are not text. The same
+   * `FileStore.write` runs, so the spillover threshold, the path cap and the
+   * row ceiling all apply exactly as they do to a model's write.
+   */
+  async seedFiles(
+    files: { path: string; base64: string }[],
+  ): Promise<{ written: FileStat[] }> {
+    const written: FileStat[] = [];
+    for (const file of files) {
+      const bytes = Uint8Array.from(atob(file.base64), (c) => c.charCodeAt(0));
+      written.push(await this.fs.write(file.path, bytes));
+    }
+    return { written };
+  }
+
+  /**
+   * One file's bytes, base64, or `null` if there is no such file.
+   *
+   * The read half of the pair above, and the only route that returns file
+   * *content*: {@link files} returns metadata precisely so that where the bytes
+   * live can be corroborated without moving them. A checker needs the bytes, so
+   * this exists and says so rather than being smuggled into {@link files}.
+   */
+  async readFile(
+    path: string,
+  ): Promise<{ path: string; base64: string | null }> {
+    const bytes = await this.fs.read(path);
+    if (bytes === null) return { path, base64: null };
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return { path, base64: btoa(binary) };
   }
 
   /**
@@ -734,6 +783,9 @@ export class AgentThread extends DurableObject<Env> {
     };
 
     const usage = emptyTurnUsage();
+    // Which model the provider says answered, collected per assistant message
+    // rather than asserted from `model.id`. See {@link ServedModel}.
+    const served = emptyServedModel(model.id);
 
     const agent = new Agent({
       streamFn,
@@ -750,7 +802,7 @@ export class AgentThread extends DurableObject<Env> {
       },
     });
 
-    agent.subscribe((event) => this.forward(event, commit, hold, usage));
+    agent.subscribe((event) => this.forward(event, commit, hold, usage, served));
 
     try {
       // Held, not sent: it commits in the same transaction as the user
@@ -774,6 +826,7 @@ export class AgentThread extends DurableObject<Env> {
             echoCalls: this.read("echo_calls"),
             stopReason: lastStopReason(agent.state.messages),
             usage,
+            served,
           },
         ],
       });
@@ -876,6 +929,7 @@ export class AgentThread extends DurableObject<Env> {
     commit: (write: TranscriptWrite) => Promise<void>,
     hold: (event: WireEvent) => void,
     usage: TurnUsage,
+    served: ServedModel,
   ): Promise<void> {
     switch (event.type) {
       case "message_update": {
@@ -891,6 +945,7 @@ export class AgentThread extends DurableObject<Env> {
         const message = event.message;
         if ("role" in message && message.role === "assistant") {
           addUsage(usage, message.usage);
+          addServed(served, servedModelOf(message));
         }
         await commit({ messages: [message] });
         return;

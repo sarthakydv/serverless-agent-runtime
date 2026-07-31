@@ -1,0 +1,230 @@
+/**
+ * The eval harness's vocabulary (feat-017).
+ *
+ * This is the instrument that produces feat-019, the project's headline result,
+ * so the shapes here are measurement decisions rather than plumbing. Three of
+ * them are worth naming up front, because retrofitting any of them would
+ * invalidate every number taken before the change:
+ *
+ * 1. **A task's score is a rate over `k` runs, never a single Bernoulli trial.**
+ *    feat-019 compares two arms across three models on ~15 tasks. At `k = 1`
+ *    each cell is 15 coin flips and a two-task difference between arms is
+ *    indistinguishable from noise. {@link TaskResult} therefore holds a list of
+ *    {@link RunRecord}, and every table states its `k` and its `n`.
+ * 2. **The model is the one the server served, not the one requested.** See
+ *    {@link ServedModel} in `src/wire.ts`. A run whose served model is not the
+ *    requested one is an *invalid measurement*, not a failed task, and the two
+ *    are counted separately.
+ * 3. **Cost is tokens.** z.ai's coding plan publishes no per-token rates, so
+ *    there is no dollar column and no computed estimate. See
+ *    {@link RunRecord.usage}.
+ */
+
+import type { ServedModel, TurnUsage } from "../src/wire";
+
+/**
+ * One assertion a checker can make.
+ *
+ * The checker is data rather than code so a task is one self-contained JSON
+ * file, which is what `evals/tasks/*.json` means. The vocabulary is small on
+ * purpose: every assertion here is one a *program* can settle from the Durable
+ * Object's own state, with no model asked to grade anything. An LLM judge would
+ * make the harness's output depend on the thing it is measuring.
+ *
+ * Every assertion carries an optional `label` used in the failure line.
+ */
+export type Assertion =
+  | { assert: "file_exists"; path: string; label?: string }
+  | { assert: "file_absent"; path: string; label?: string }
+  | {
+      assert: "file_matches";
+      path: string;
+      pattern: string;
+      flags?: string;
+      label?: string;
+    }
+  | { assert: "file_equals"; path: string; text: string; label?: string }
+  | {
+      assert: "file_bytes";
+      path: string;
+      atLeast?: number;
+      atMost?: number;
+      label?: string;
+    }
+  | { assert: "file_count"; equals?: number; atLeast?: number; label?: string }
+  | { assert: "answer_matches"; pattern: string; flags?: string; label?: string }
+  | { assert: "tool_used"; tool: string; atLeast?: number; label?: string }
+  | { assert: "no_tool_errors"; label?: string }
+  /**
+   * No tool reported a truncated result.
+   *
+   * This exists because of a trap feat-016 left behind: a `run_js` result that
+   * hit an output cap is `ok: true, complete: false` — successful *and*
+   * partial. A checker reading only `ok` scores a truncated answer as a clean
+   * pass, and `grep`'s result carries the same `complete` field with the same
+   * meaning. Assert this on any task whose answer could be large.
+   */
+  | { assert: "no_truncated_results"; label?: string }
+  /**
+   * The agent called `tool` and got an error, and then called it again and did
+   * not. T4.2 asks for a task that requires recovering from its own error;
+   * this is how a checker settles that it actually recovered rather than
+   * giving up or never failing in the first place.
+   */
+  | { assert: "tool_error_then_success"; tool: string; label?: string };
+
+/** One eval task, as it appears in `evals/tasks/*.json`. */
+export interface EvalTask {
+  id: string;
+  /** One line, for the results table. */
+  title: string;
+  /** What the agent is asked to do. Sent verbatim as the turn's prompt. */
+  prompt: string;
+  /**
+   * Files placed in the thread's filesystem before the prompt is sent, written
+   * through `POST /thread/:id/seed` — no model, no sandbox. `text` is written
+   * as UTF-8; `base64` for bytes that are not text. Exactly one of the two.
+   */
+  seed?: { path: string; text?: string; base64?: string }[];
+  check: Assertion[];
+  /**
+   * `pass` (the default) or `fail`.
+   *
+   * `fail` marks a **negative control**: a task the harness asserts must *not*
+   * pass its own checker. A suite with no negative control cannot tell "the
+   * agent is good" from "the checker cannot say no", and an all-pass table on a
+   * broken agent measures nothing. A negative control that passes fails the
+   * whole run — see {@link SuiteResult.controlsHeld}.
+   */
+  expect?: "pass" | "fail";
+  /** Milliseconds to wait for the turn. Defaults to {@link DEFAULT_TURN_TIMEOUT_MS}. */
+  timeoutMs?: number;
+  /** Free-text note carried into the results JSON. Not used by the runner. */
+  note?: string;
+}
+
+/** How a single run ended, before the checker is consulted. */
+export type RunOutcome =
+  /** The turn finished and the checker ran. */
+  | "checked"
+  /** The turn produced an `error` event, or never finished. The checker did not run. */
+  | "turn-failed"
+  /** Something before the turn failed — seeding, the socket, the route. */
+  | "harness-failed";
+
+/** One assertion's verdict. */
+export interface CheckResult {
+  ok: boolean;
+  label: string;
+  detail: string;
+}
+
+/**
+ * One execution of one task: one fresh thread, one turn, one checker pass.
+ *
+ * There is no `cost` field, and there will not be one unless z.ai publishes a
+ * rate for this plan. `usage` is the provider's own count and is the cost
+ * column. A dollar figure computed from a zero rate would read as a measured
+ * zero.
+ */
+export interface RunRecord {
+  taskId: string;
+  /** 1-based, out of `k`. */
+  run: number;
+  /** The thread this run used. Fresh per run — never shared, never reused. */
+  thread: string;
+  outcome: RunOutcome;
+  /** Whether the checker passed. `false` whenever `outcome !== "checked"`. */
+  passed: boolean;
+  checks: CheckResult[];
+  /** Wall clock from the prompt frame to the `done` event, measured client-side. */
+  wallMs: number;
+  usage: TurnUsage | null;
+  /** Which model actually answered. `null` when the turn never reached `done`. */
+  served: ServedModel | null;
+  /** Present when `outcome` is not `checked`. */
+  error?: string;
+}
+
+/** Every run of one task, plus the verdict over them. */
+export interface TaskResult {
+  taskId: string;
+  title: string;
+  expect: "pass" | "fail";
+  runs: RunRecord[];
+  /** How many of `runs` passed their checker. */
+  passes: number;
+  /** `runs.length`. Stated in the table because it can differ from `k`. */
+  k: number;
+  /**
+   * Did this task behave as the suite requires?
+   *
+   * For `expect: "pass"` this is informational — a task is allowed to fail, and
+   * a suite where nothing fails measures nothing. For `expect: "fail"` it is
+   * load-bearing: a negative control that passed means the checker cannot say
+   * no, and nothing else in the table can be trusted.
+   */
+  controlHeld: boolean;
+}
+
+export interface SuiteResult {
+  /** ISO 8601, stamped when the run started. */
+  startedAt: string;
+  /** The deployed Worker the runs went to. */
+  worker: string;
+  /** Its `version_metadata` id, from `/health`. `null` if it did not report one. */
+  version: string | null;
+  /** The model id every run asked for. */
+  model: string;
+  /**
+   * The tool surface the agent had. feat-019 compares `tools` against a
+   * `run_js`-only arm; only `tools` exists today, and the field is recorded so
+   * results taken now are not ambiguous once the second arm exists.
+   */
+  arm: "tools";
+  /** Runs per task. */
+  k: number;
+  /** Tasks in the suite. */
+  n: number;
+  tasks: TaskResult[];
+  /** True iff every negative control failed as required. */
+  controlsHeld: boolean;
+  /**
+   * True iff every completed run was served by the model it asked for. False
+   * means the table's model column is wrong and the numbers are not a
+   * measurement of that model.
+   */
+  modelPinned: boolean;
+}
+
+/** A turn that has not finished in this long is not going to. */
+export const DEFAULT_TURN_TIMEOUT_MS = 300_000;
+
+/**
+ * Runs per task when `--k` is not given.
+ *
+ * Three, not one. A single run per cell cannot separate a two-task difference
+ * between arms from noise, and feat-019's whole claim is such a difference.
+ * Configurable rather than fixed because a smoke run of a new task does not
+ * need three, and a tighter comparison may want more.
+ */
+export const DEFAULT_K = 3;
+
+/**
+ * Concurrent turns the runner will have in flight, per model.
+ *
+ * **These are z.ai's published per-model limits, not measured ones.** They
+ * differ sharply between tiers, which matters for feat-019's sweep: at
+ * `glm-4.7`'s limit of 1 the runner is sequential no matter what it is asked
+ * for, so that arm's wall-clock is the sum of its turns. Recorded in
+ * `docs/DECISIONS.md` with the sweep-time consequence rather than discovered
+ * during the sweep.
+ *
+ * A model not named here runs sequentially. An unknown limit is not a licence
+ * to guess a high one — a 429 mid-sweep costs more than a slow sweep.
+ */
+export const MODEL_CONCURRENCY: Record<string, number> = {
+  "glm-4.5-air": 5,
+  "glm-4.7": 1,
+  "glm-5.2": 10,
+};

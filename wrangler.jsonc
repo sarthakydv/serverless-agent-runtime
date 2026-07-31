@@ -40,6 +40,15 @@
       "new_sqlite_classes": ["AgentThread"]
     }
   ],
+  // feat-017. `/health` reports the deployment version it is running, so an
+  // eval result can name the code that produced it, and so the "deploys are not
+  // atomic" trap has an answer: poll this until it reads the version you just
+  // deployed, then measure. Without it the only handle on the version is
+  // `wrangler deployments list` on the developer's machine, which says nothing
+  // about which version served a given request.
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
+  },
   "observability": {
     "enabled": true
   }

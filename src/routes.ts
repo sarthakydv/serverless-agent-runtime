@@ -31,6 +31,12 @@ const THREAD_ACTIONS = [
   // `run_js` makes, with no model in the loop, so the sandbox's behaviour can be
   // measured for zero tokens. Creates a billable Dynamic Worker per call.
   "run",
+  // feat-017's pair. `seed` (POST) writes an eval task's starting files; `file`
+  // (GET ?path=) reads one file's bytes back for its checker. Both go straight
+  // to `FileStore` — no model, no sandbox — because a task's setup and its
+  // ground truth must not be produced by the thing under measurement.
+  "seed",
+  "file",
 ] as const;
 
 function isThreadAction(value: string): value is ThreadAction {
