@@ -20,6 +20,7 @@
  *    {@link RunRecord.usage}.
  */
 
+import type { Arm } from "../src/arm";
 import type { ServedModel, TurnUsage } from "../src/wire";
 
 /**
@@ -177,11 +178,14 @@ export interface SuiteResult {
   /** The model id every run asked for. */
   model: string;
   /**
-   * The tool surface the agent had. feat-019 compares `tools` against a
-   * `run_js`-only arm; only `tools` exists today, and the field is recorded so
-   * results taken now are not ambiguous once the second arm exists.
+   * The tool surface the agent had — feat-019's comparison axis.
+   *
+   * `tools` is the curated surface (seven file tools, `run_js`, `echo`); `code`
+   * is `run_js` alone over the raw `ctx.fs` API. Recorded on the suite rather
+   * than inferred from the filename, because the filename is a convenience and
+   * this is the label on the number.
    */
-  arm: "tools";
+  arm: Arm;
   /** Runs per task. */
   k: number;
   /** Tasks in the suite. */
@@ -211,20 +215,58 @@ export const DEFAULT_TURN_TIMEOUT_MS = 300_000;
 export const DEFAULT_K = 3;
 
 /**
- * Concurrent turns the runner will have in flight, per model.
+ * Turns in flight during feat-019's sweep — **4**, and one model at a time.
  *
- * **These are z.ai's published per-model limits, not measured ones.** They
- * differ sharply between tiers, which matters for feat-019's sweep: at
- * `glm-4.7`'s limit of 1 the runner is sequential no matter what it is asked
- * for, so that arm's wall-clock is the sum of its turns. Recorded in
- * `docs/DECISIONS.md` with the sweep-time consequence rather than discovered
- * during the sweep.
+ * Half the highest level `bun scripts/concurrency-probe.ts` measured clean (8),
+ * because the probe fires one-token requests and a real turn holds a connection
+ * open for tens of seconds while making several provider requests in sequence.
+ * Half of a measured ceiling is margin for that difference; running at the
+ * ceiling itself would be treating a probe of admission as a probe of load.
  *
- * A model not named here runs sequentially. An unknown limit is not a licence
- * to guess a high one — a 429 mid-sweep costs more than a slow sweep.
+ * **One model at a time is the other half of the rule, and it is the half the
+ * first sweep got wrong.** The ceiling is on the account, so two models running
+ * together spend one budget between them.
+ */
+export const SWEEP_CONCURRENCY = 4;
+
+/**
+ * Concurrent turns the runner will have in flight.
+ *
+ * ## ⚠️ CORRECTED BY MEASURING — the published per-model limits are not the
+ * limit, and the limit is not per model
+ *
+ * This used to hold z.ai's **published** per-model figures — `glm-4.5-air` 5,
+ * `glm-4.7` 1, `glm-5.2` 10 — and said honestly that they were published rather
+ * than measured. feat-019 found out what that was worth. Its first sweep
+ * launched the three models as parallel processes on the theory that the limits
+ * are per model, and:
+ *
+ * - **59 of `glm-5.2`'s 75 arm-A runs came back
+ *   `429 {"code":"1302","message":"Rate limit reached for requests"}`** at the
+ *   published limit of 10;
+ * - `glm-4.7` and `glm-5-turbo`, each running at concurrency **1** and
+ *   therefore unaffected if the limit were per model, lost most of their runs
+ *   in the same window.
+ *
+ * The whole sweep was discarded and re-run. `bun scripts/concurrency-probe.ts`
+ * then measured the truth directly against the provider:
+ *
+ * | level | glm-5.2 | glm-4.7 | glm-5-turbo |
+ * |---|---|---|---|
+ * | 1–6 | clean | clean | clean |
+ * | 8 | clean | — | — |
+ * | 10 | **2/30 rate-limited** | — | — |
+ *
+ * So `glm-4.7` tolerates **6**, not 1, and `glm-5.2` fails at **10**, not 10.
+ * Both published numbers are wrong, in opposite directions, and the quantity
+ * that actually binds is an **account-wide** ceiling of 8–9 concurrent requests
+ * shared by every model in flight.
+ *
+ * {@link SWEEP_CONCURRENCY} is what the sweep runs at.
  */
 export const MODEL_CONCURRENCY: Record<string, number> = {
-  "glm-4.5-air": 5,
-  "glm-4.7": 1,
-  "glm-5.2": 10,
+  "glm-4.5-air": SWEEP_CONCURRENCY,
+  "glm-4.7": SWEEP_CONCURRENCY,
+  "glm-5-turbo": SWEEP_CONCURRENCY,
+  "glm-5.2": SWEEP_CONCURRENCY,
 };

@@ -43,10 +43,30 @@ function glm(
   };
 }
 
-/** The three tiers feat-019 compares, plus the default. */
+/**
+ * The tiers feat-019 compares, plus the default.
+ *
+ * **`glm-4.5-air` is kept and is not one of the three.** feat-017 measured that
+ * z.ai answers it with `glm-4.7`, and feat-019 re-confirmed that on the day of
+ * its sweep — so a row labelled `glm-4.5-air` would be `glm-4.7` compared
+ * against itself. It is left declared rather than deleted because `bun run
+ * evals --model glm-4.5-air` exiting 1 with `!! served glm-4.7` is the
+ * demonstration that the check works, and removing the id would turn that
+ * demonstration into an "unknown model" error about something else.
+ *
+ * **`glm-5-turbo` is the third tier in its place.** The coding plan supports
+ * `glm-4.7`, `glm-5-turbo` and `glm-5.2` on every plan level; all three were
+ * probed and all three pin. `glm-4.5` was the other candidate and was rejected
+ * for a reason that is not about capability: pi's model store carries no entry
+ * for it, so its `contextWindow` and `maxTokens` would have had to be invented
+ * or bisected out of the provider, and this repository does not publish a
+ * number it did not measure. Every value below is copied from
+ * `~/.pi/agent/models-store.json`.
+ */
 export const MODELS: Record<string, Model<"openai-completions">> = {
   "glm-4.5-air": glm("glm-4.5-air", "GLM-4.5-Air", 131072, 98304),
   "glm-4.7": glm("glm-4.7", "GLM-4.7", 204800, 131072),
+  "glm-5-turbo": glm("glm-5-turbo", "GLM-5-Turbo", 200000, 131072),
   "glm-5.2": glm("glm-5.2", "GLM-5.2", 1000000, 131072),
 };
 

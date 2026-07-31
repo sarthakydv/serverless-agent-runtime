@@ -87,4 +87,32 @@ describe("parseClientMessage", () => {
       expect(parsed.error).toMatch(expected);
     }
   });
+
+  test("feat-019's arm: carried when given, absent when not", () => {
+    expect(
+      parseClientMessage('{"type":"prompt","prompt":"hi","arm":"code"}'),
+    ).toEqual({
+      ok: true,
+      message: { type: "prompt", prompt: "hi", arm: "code" },
+    });
+    // Absent rather than defaulted here. The Durable Object applies
+    // DEFAULT_ARM, so every client written before this field existed keeps
+    // getting the surface it was written against, and the frame stays a record
+    // of what the client actually said.
+    const plain = parseClientMessage('{"type":"prompt","prompt":"hi"}');
+    expect(plain.ok && "arm" in plain.message).toBe(false);
+  });
+
+  test("an arm that is not an arm is refused, never quietly defaulted", () => {
+    // The one error the comparison cannot survive: `--arm tool` running arm A
+    // and writing the result into arm B's column.
+    for (const bad of ['"tool"', '"TOOLS"', '"js"', "7", "null", "true"]) {
+      const parsed = parseClientMessage(
+        `{"type":"prompt","prompt":"hi","arm":${bad}}`,
+      );
+      expect(parsed.ok).toBe(false);
+      if (parsed.ok) continue;
+      expect(parsed.error).toMatch(/`arm` must be one of tools, code/);
+    }
+  });
 });

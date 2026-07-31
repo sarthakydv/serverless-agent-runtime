@@ -2,13 +2,13 @@
  * `bun run evals` — feat-017's acceptance check.
  *
  *   bun run evals [--worker https://host] [--model glm-4.7] [--k 3]
- *                 [--task <id>] [--detail] [--concurrency <n>]
+ *                 [--arm tools|code] [--task <id>] [--detail] [--concurrency <n>]
  *
  * Runs every task in `evals/tasks/` `k` times against the **deployed** Worker
  * and prints a table of pass/fail, tokens, wall-clock and cost per task. The
  * full record — every run, every assertion, the thread it used and the model
- * that served it — is written to `evals/results/<stamp>.json`, which is what
- * feat-019 aggregates.
+ * that served it — is written to `evals/results/<stamp>-<model>-<arm>.json`,
+ * which is what `bun evals/compare.ts` aggregates into feat-019's table.
  *
  * ## Exit status
  *
@@ -22,6 +22,7 @@
  * - a harness failure — seeding, the socket, or reading state back.
  */
 
+import { type Arm, ARMS, DEFAULT_ARM, isArm } from "../src/arm";
 import { readSharedSecret } from "../scripts/lib/ws";
 import { formatTable, formatTaskDetail } from "./report";
 import { pooled, runOnce } from "./run";
@@ -48,6 +49,16 @@ const model = flag("model") ?? "glm-4.7";
 const k = Number(flag("k") ?? DEFAULT_K);
 const only = flag("task");
 const detail = has("detail");
+
+// feat-019. Refused rather than defaulted when it is present and unrecognised:
+// `--arm tool` quietly measuring arm A and writing it into a file the
+// comparison reads as arm B is the one error this whole feature cannot survive.
+const armFlag = flag("arm");
+if (armFlag !== undefined && !isArm(armFlag)) {
+  console.error(`--arm must be one of ${ARMS.join(", ")}, got ${JSON.stringify(armFlag)}`);
+  process.exit(2);
+}
+const arm: Arm = armFlag ?? DEFAULT_ARM;
 
 if (!Number.isInteger(k) || k < 1) {
   console.error(`--k must be a positive integer, got ${JSON.stringify(flag("k"))}`);
@@ -100,6 +111,7 @@ const stamp = startedAt.replace(/[-:.TZ]/g, "").slice(0, 14);
 console.log(`worker       ${worker}`);
 console.log(`version      ${version ?? "unreported"}`);
 console.log(`model        ${model}  (concurrency ${concurrency})`);
+console.log(`arm          ${arm}`);
 console.log(`tasks        ${tasks.length}, k = ${k}, ${tasks.length * k} runs`);
 console.log(`started      ${startedAt}\n`);
 
@@ -115,6 +127,7 @@ for (const task of tasks) {
           origin: worker,
           secret,
           model,
+          arm,
           stamp,
           log: (line) => console.log(line),
         });
@@ -125,7 +138,7 @@ for (const task of tasks) {
               ? "pass"
               : "fail";
         console.log(
-          `  ${task.id} run ${run}/${k}  ${badge.padEnd(14)} ` +
+          `  ${arm}/${task.id} run ${run}/${k}  ${badge.padEnd(14)} ` +
             `${String(record.wallMs).padStart(6)}ms  ` +
             `${String(record.usage?.totalTokens ?? 0).padStart(7)} tok` +
             (record.served && !record.served.pinned
@@ -166,7 +179,7 @@ const suite: SuiteResult = {
   worker,
   version,
   model,
-  arm: "tools",
+  arm,
   k,
   n: tasks.length,
   tasks: results,
@@ -185,7 +198,7 @@ if (detail) {
 }
 
 // ── the record feat-019 aggregates ──────────────────────────────────────────
-const resultsPath = `${import.meta.dir}/results/${stamp}-${model}.json`;
+const resultsPath = `${import.meta.dir}/results/${stamp}-${model}-${arm}.json`;
 await Bun.write(resultsPath, JSON.stringify(suite, null, 2) + "\n");
 console.log(`\nwritten      ${resultsPath}`);
 

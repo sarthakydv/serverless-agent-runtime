@@ -24,6 +24,7 @@
 import { RawWebSocket } from "../scripts/lib/ws";
 import type { ServedModel, TurnUsage } from "../src/wire";
 import { allPassed, pathsNeeded, runChecks, type ObservedTool, type RunSnapshot } from "./check";
+import type { Arm } from "../src/arm";
 import { DEFAULT_TURN_TIMEOUT_MS, type EvalTask, type RunRecord } from "./types";
 
 export interface RunnerConfig {
@@ -31,6 +32,8 @@ export interface RunnerConfig {
   origin: string;
   secret: string;
   model: string;
+  /** feat-019's comparison axis. Sent on the prompt frame, never inferred. */
+  arm: Arm;
   /** Distinguishes this invocation's threads from every other invocation's. */
   stamp: string;
   /** Called with each line of per-run progress, so the CLI owns the output. */
@@ -50,11 +53,24 @@ function fromBase64(value: string): Uint8Array {
 }
 
 /**
- * The thread one run uses. Unique in three dimensions — task, run index and
+ * The thread one run uses. Unique in four dimensions — task, run index, arm and
  * invocation — because any collision silently shares state between runs.
+ *
+ * **The arm is in the id, and it is not decoration.** feat-019 runs the two arms
+ * as separate processes, sometimes launched together, and `stamp` has one-second
+ * resolution: two invocations starting inside the same second would otherwise
+ * mint identical ids, and arm B's turn would land in a Durable Object that
+ * already holds arm A's files and arm A's transcript. That is the exact failure
+ * this function exists to prevent, and it would show up as an implausibly good
+ * arm B rather than as an error.
  */
-export function threadIdFor(task: EvalTask, run: number, stamp: string): string {
-  return `eval-${task.id}-r${run}-${stamp}`;
+export function threadIdFor(
+  task: EvalTask,
+  run: number,
+  stamp: string,
+  arm: Arm,
+): string {
+  return `eval-${arm}-${task.id}-r${run}-${stamp}`;
 }
 
 async function api(
@@ -85,7 +101,7 @@ export async function runOnce(
   run: number,
   config: RunnerConfig,
 ): Promise<RunRecord> {
-  const thread = threadIdFor(task, run, config.stamp);
+  const thread = threadIdFor(task, run, config.stamp, config.arm);
   const base: Omit<RunRecord, "outcome" | "passed" | "checks" | "wallMs"> = {
     taskId: task.id,
     run,
@@ -141,7 +157,12 @@ export async function runOnce(
   let usage: TurnUsage | null = null;
   let served: ServedModel | null = null;
   try {
-    socket.send({ type: "prompt", prompt: task.prompt, model: config.model });
+    socket.send({
+      type: "prompt",
+      prompt: task.prompt,
+      model: config.model,
+      arm: config.arm,
+    });
     const done = await socket.waitFor(
       ({ event }) =>
         event.type === "done" || event.type === "error" || event.type === "rejected",

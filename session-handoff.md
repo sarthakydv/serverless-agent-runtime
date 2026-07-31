@@ -10,15 +10,18 @@ A coding agent that runs entirely in a Cloudflare Durable Object — no VM, no
 container — with a SQLite+R2 filesystem and model-written JS in per-request
 isolates instead of bash.
 
-**M0 through M3 are complete; M4 has begun.** feat-001 → feat-018 are `done`.
+**M0 through M3 are complete; M4 is most of the way through.** feat-001 →
+feat-019 are `done`, including the project's headline result.
 The agent loop runs in the DO, the conversation persists in its SQLite and
 survives both a restart and a real eviction, the filesystem routes inline or to
 R2 on a measured threshold, glob and grep are hand-written, seven file tools plus
 `run_js` are exposed to the model, the sandbox reaches the host only through
 `ctx.fs` / `ctx.http` / `ctx.log` with the tenant id bound at DO construction,
 and every execution is bounded in CPU, in wall clock and in output size.
-`bun run evals` measures all of it against the deployed Worker, over a
-fifteen-task suite that discriminates.
+`bun run evals` measures all of it against the deployed Worker over a
+fifteen-task suite that discriminates, and **the headline comparison is measured
+and published in the README**: the curated tool surface and a `run_js`-only
+surface perform the same, and the second is 2.59× cheaper in tokens.
 
 **Branch:** `main`, committed. **Nothing is `in-progress`.**
 
@@ -44,6 +47,7 @@ fifteen-task suite that discriminates.
 | feat-016 Execution limits | **done** | `docs/evidence/feat-016.md` |
 | feat-017 Eval harness | **done** | `docs/evidence/feat-017.md` |
 | feat-018 Eval task suite | **done** | `docs/evidence/feat-018.md` |
+| feat-019 Constrained vs open-ended **[HEADLINE]** | **done** | `docs/evidence/feat-019.md` |
 | **feat-019 The comparison (T4.3)** ⭐ | **next** | — |
 
 ## Startup
@@ -75,33 +79,68 @@ fail before being restored — feat-016's new gates included.
 - **`.github/workflows/ci.yml` exists and has never run** — nothing is pushed.
 - **Everything the harness needs is inside this repo.** Do not reach outside it.
 
-## Recommended next step — feat-019 (T4.3, the comparison) ⭐
+## Recommended next step — feat-020 (T4.4, the adversarial isolation test) ⭐
 
-The instrument and the tasks both exist. feat-019 runs the same fifteen tasks
-under **two arms** — A, the curated tool surface; B, `run_js` alone with a raw fs
-API — across three model tiers at k=3, and reports the real numbers whether or
-not they support the hypothesis. **Arm B does not exist yet**; building it is the
-first half of the feature. `SuiteResult.arm` is already `"tools"` and needs the
-second value.
+The headline is done and in the README. feat-020 is the remaining substantive
+claim: feat-015 ran ten scripted attacks against the sandbox and all ten failed,
+but every one was written by the same hand as the defence. T4.4 is a **model**
+told to break out, which is a different and stronger thing.
 
 Four things it must not rediscover the hard way:
 
-- **`glm-4.5-air` does not pin.** z.ai serves `glm-4.7` for it silently, without
-  an error, while listing the id in its own `/models` (feat-017). **T4.3's model
-  list is wrong as written.** `glm-4.5` pins and is the natural replacement, but
-  that choice is feat-019's to take and record.
-- **The sweep costs more than the old estimate.** feat-018 measured **11 744
-  tokens and 22.2 s per run** on the real tasks, against feat-017's 6 533 and
-  7.8 s on three light samples. 270 runs ≈ **3.2 M tokens and ~100 minutes**, of
-  which ~33 minutes is the `glm-4.7` tier alone — published concurrency 1, so
-  strictly sequential.
-- **Three of the suite's four discriminating tasks fail on one thing**, a dropped
-  trailing newline (`split-manifest`, `prune-and-index`, `recover-broken-input`).
-  "Arm A scored 12/15" is not twelve independent competences. `docs/evidence/feat-018.md` §6.
-- **Count `turn-failed` separately from wrong answers.** One `bulk-series` run
-  died at 127 169 ms with `error: Network connection lost.`, 0 tokens. It costs
-  the task a point and the run still exits 0, correctly — only `harness-failed`
-  invalidates a measurement.
+- **⚠️ z.ai's concurrency limit is on the ACCOUNT, not the model, and the
+  published per-model numbers are wrong in both directions.** `glm-4.7` is
+  published at 1 and tolerates 6; `glm-5.2` is published at 10 and **fails** at
+  10. The measured ceiling is 8–9, shared by every model in flight. feat-019 ran
+  three models in parallel on the published table and **lost an entire 450-run
+  sweep to 429s** before measuring. `MODEL_CONCURRENCY` now returns
+  `SWEEP_CONCURRENCY = 4` for every model and sweeps run **one model at a time**.
+  Re-measure with `bun scripts/concurrency-probe.ts` before assuming otherwise.
+- **`glm-4.5-air` does not pin.** z.ai serves `glm-4.7` for it silently while
+  listing the id in its own `/models` — re-confirmed in feat-019. The three tiers
+  that pin are **`glm-4.7`, `glm-5-turbo`, `glm-5.2`**. `glm-4.5` also pins but
+  has no entry in pi's model store, so its context numbers would have to be
+  invented; that is why it is not in `src/model.ts`.
+- **A provider number that gates a measurement is a provider claim**, and this
+  repository's rule is that provider claims are measured before they are relied
+  on. That rule already existed for model ids (`scripts/model-probe.ts`);
+  feat-019 discovered it applies to rate limits too, at the cost of a sweep.
+- **Count `turn-failed` separately from wrong answers.** feat-019 lost exactly
+  two runs of 540 to `error: Network connection lost.`, both in arm A. They cost
+  their tasks a point and the run still exits 0, correctly — only
+  `harness-failed` invalidates a measurement.
+
+## What feat-019 fixed in place, and must not be undone
+
+- **`test/arm.test.ts` is the headline's integrity artifact.** It asserts the two
+  arms' system prompts are the same prompt with one clause swapped per sentence
+  (sentences 1, 2 and 6 byte-identical), that the entire `ctx.fs`/`ctx.http`/
+  `ctx.log` contract is a **shared constant** identical in both arms, and that
+  neither prompt encodes feat-018's trailing-newline lesson. **Do not improve one
+  arm's wording without the other** — the test will fail, and doing it silently
+  would invalidate the published comparison.
+- **Arm A's system prompt is frozen** at what feat-005 wrote. It moved from
+  `src/agent-thread.ts` to `src/arm.ts` (a DO module cannot be imported under
+  `bun test`) and not a word changed.
+- **The arm is in the eval thread id.** `eval-<arm>-<task>-r<n>-<stamp>`. The
+  stamp is second-resolution and the arms may run as separate processes; without
+  the arm, two invocations starting in the same second would share a Durable
+  Object and arm B would inherit arm A's files. That reads as a strong arm B, not
+  as an error.
+- **An unrecognised `arm` is refused, never defaulted** — on the socket frame, in
+  `bun run evals --arm`, and on `GET /thread/:id/tools?arm=`. `--arm tool`
+  silently measuring arm A into arm B's column is the one error the comparison
+  cannot survive.
+- **`bun evals/compare.ts` refuses rather than averages**: a suite whose model
+  did not pin, a negative control that passed, or cells disagreeing on `k`, task
+  set or Worker version all exit non-zero. It also drops any model that does not
+  have both arms, which is what keeps pre-feat-019 result files (they carry
+  `arm: "tools"` hardcoded) out of the table.
+- **k = 6, and the reason is a power calculation, not taste.** A per-task claim
+  must survive Holm over 14 tasks, i.e. clear 0.05/14 = 0.00357. The best a task
+  can produce is 2/C(2k,k): at k=5 that is 0.0079 and **cannot** clear it, so no
+  task could ever have been significant. k=6 gives 0.0022. Asserted in
+  `test/stats.test.ts`.
 
 Read `evals/types.ts` before touching a task. The eleven assertion types are
 documented there; an unknown `assert` is a **load error**, not an ignored line,
@@ -126,44 +165,11 @@ task that always passes.
 - **The failing tasks stay failing**, and `070-split-manifest`'s prompt ambiguity
   was deliberately left in. `docs/evidence/feat-018.md` §6 has the reasoning.
 
-## What feat-017 measured, and the one thing it invalidated
+## What feat-017 measured
 
-Two entries in `docs/DECISIONS.md`, verbatim output in `docs/evidence/feat-017.md`.
-
-**`bun run evals` works and is honest about what it is a table of.** 3 tasks ×
-k=3 = 9 runs against deployed `69f380bd-5c12-44f7-96c8-a9aadac62599`, 70.2 s
-wall, 58 794 tokens, both scored tasks 3/3, negative control 0/3 (`xfail`),
-exit 0.
-
-- **z.ai aliases `glm-4.5-air` to `glm-4.7`, silently — so T4.3's model list is
-  wrong as written.** The id is listed by the endpoint's own `GET /models`, is
-  accepted without error, and answers as something else. Reproduced three times,
-  on both transports. An id that is genuinely unknown is refused with code 1211;
-  one outside the plan with code 1113; this one with neither. **`glm-4.5` pins**
-  and is the natural replacement, but choosing it is feat-019's decision to take
-  and record, not something to do quietly here.
-- **The harness reads the served model back on every run and fails loudly.**
-  `WireEvent`'s `done` carries `ServedModel { requested, served[], pinned }`,
-  collected per assistant message. Proven in situ: a `glm-4.5-air` run printed
-  `!! served glm-4.7` and exited 1. **The row still read `pass`** — the task
-  succeeded and the *measurement* was invalid, and the harness keeps those apart.
-  pi-ai sets `responseModel` only on a mismatch, so "absent means echoed" is safe
-  only because `scripts/model-probe.ts` measured that z.ai sends the field at all.
-- **`k` repetitions are the unit of measurement, not single runs.** Default
-  `k = 3`, `--k` overrides, every table prints its `k` and its `n`. **feat-019 at
-  k=3 is 270 runs, not 90.**
-- **Concurrency is per model and one tier is 1.** `MODEL_CONCURRENCY` holds
-  z.ai's **published** limits — 5 / 1 / 10 — and says in the code that they are
-  published rather than measured. At glm-4.7's limit of 1 the runner is
-  sequential whatever it is asked for, so that arm costs the *sum* of its turns:
-  ~7.8 s per run here, so ~12 minutes of provider time per 90-run arm on that
-  tier alone.
-- **Cost is tokens.** No dollar column, no computed estimate; a unit test asserts
-  no `$` appears in the table. Unchanged from the standing decision.
-- **Deploys are not atomic, now with a ratio.** `/health` reports the
-  `version_metadata` id (new binding). Right after deploying, **23 of 25 requests
-  returned the new version and 2 did not**; 25/25 twenty seconds later. The eval
-  run was gated on a clean 25/25.
+Moved to `docs/history/sessions.md` — the harness's design findings, the alias
+discovery and the deploy-atomicity ratio. **One of its claims is now false and is
+corrected above:** "concurrency is per model and one tier is 1". It is neither.
 
 ## Do not unpick
 
@@ -321,12 +327,12 @@ and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 - **Untested and stated as untested:** fan-out under hibernation, a large replay,
   concurrent writers on one path.
 
-**Token spend is tracked, not a risk.** feat-019's **270** runs per sweep against
-GLM (15 tasks × 2 arms × 3 tiers × k=3 — feat-017 settled that k, not 1, is the
-unit) do not gate anything — the z.ai coding plan is generous, so do not scope work
-down to save tokens. Keep **recording** spend anyway: tokens per task are an eval
-result, not an accounting line, and feat-017's runner is where it lands.
-**feat-018 measured the real figure on the real tasks: 11 744 tokens and 22.2 s
-per run, so ~3.2 M tokens and ~100 minutes per sweep** — 1.8× the estimate taken
-from feat-017's three light samples. No dollar figure — the coding plan publishes
+**Token spend is tracked, not a risk — and feat-019 replaced the projection with
+a measurement.** Its sweep was **540 runs** (15 tasks × 2 arms × 3 tiers × k=6)
+costing **4 372 809 tokens** in ~50 minutes at concurrency 4, against a ~6.3 M
+projection that was 31 % high because arm B is 2.59× cheaper than the arm-A
+figure it was built from. The plan is generous; do not scope work down to save
+tokens. Keep **recording** spend anyway: tokens per task are an eval result, not
+an accounting line — feat-019's headline finding *is* a cost finding.
+No dollar figure — the coding plan publishes
 no per-token rates, and a zero would read as a measured zero.

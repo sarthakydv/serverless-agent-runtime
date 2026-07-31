@@ -5,6 +5,7 @@ import type {
   AgentTool,
 } from "@earendil-works/pi-agent-core";
 import { DurableObject } from "cloudflare:workers";
+import { type Arm, DEFAULT_ARM, SYSTEM_PROMPTS } from "./arm";
 import { offersSubprotocol, WS_SUBPROTOCOL } from "./auth";
 import type { Env } from "./env";
 import {
@@ -72,31 +73,12 @@ interface Attachment {
 }
 
 /**
- * The system prompt, and what it is deliberately not doing.
- *
- * It describes the filesystem and tells the model to use the tools rather than
- * answer from memory. It does **not** carry any security instruction, and
- * nothing in it is load-bearing for isolation — the project's isolation claim
- * turns on that being true, and it stays true by there being nothing here to
- * remove. The per-tool contracts (which glob syntax, which regex constructs,
- * what a cap does) live in the tool descriptions, where the model reads them
- * next to the call it is about to make.
+ * The system prompt lives in `src/arm.ts` — one per arm, with the fairness
+ * argument for the pair. It moved there in feat-019 because a Durable Object
+ * module cannot be imported under `bun test`, and the two prompts have to be
+ * reachable by the test that asserts they are the same prompt with one clause
+ * swapped per sentence. Nothing about arm A's text changed in the move.
  */
-const SYSTEM_PROMPT = [
-  "You are a coding agent running inside a Cloudflare Durable Object.",
-  "You have a filesystem of your own: paths are absolute, there is no working",
-  "directory, and it starts empty. Use the file tools to read and change it",
-  "rather than answering from memory — you cannot see a file you have not read.",
-  "When a result says complete: false, it is a subset of the truth: read",
-  "skipped and stoppedBy before concluding that something is not there.",
-  "You also have `echo`, a diagnostic that returns a counter held by the",
-  "server; when asked to echo something, call it and state both values.",
-  // Was an unconditional "keep replies to a couple of sentences" in feat-005,
-  // where every turn was an echo round-trip. feat-008 needs turns long enough
-  // to be interrupted part-way through, so length is now the user's call.
-  "Answer briefly unless the user asks for a longer answer, and then write the",
-  "length they asked for.",
-].join(" ");
 
 /**
  * One Durable Object per conversation thread. Its SQLite database is the whole
@@ -356,11 +338,12 @@ export class AgentThread extends DurableObject<Env> {
    * `src/tools/files.ts` — so there is nothing in a tool call the model could
    * fill in to reach another thread's rows.
    */
-  private buildTools(): AgentTool<any>[] {
+  private buildTools(arm: Arm = DEFAULT_ARM): AgentTool<any>[] {
     return createThreadTools(
       this.fs,
       (text) => this.recordEcho(text),
       (code, input) => this.runSandbox(code, input),
+      arm,
     );
   }
 
@@ -517,8 +500,8 @@ export class AgentThread extends DurableObject<Env> {
    * running Durable Object hands the model rather than a number maintained by
    * hand alongside the code.
    */
-  tools(): ToolRegistry {
-    return describeTools(this.buildTools());
+  tools(arm: Arm = DEFAULT_ARM): ToolRegistry {
+    return describeTools(this.buildTools(arm));
   }
 
   /**
@@ -638,7 +621,12 @@ export class AgentThread extends DurableObject<Env> {
 
     this.turnInFlight = true;
     try {
-      await this.runTurn(parsed.message.prompt, parsed.message.model, ws);
+      await this.runTurn(
+        parsed.message.prompt,
+        parsed.message.model,
+        parsed.message.arm ?? DEFAULT_ARM,
+        ws,
+      );
     } finally {
       this.turnInFlight = false;
     }
@@ -728,6 +716,7 @@ export class AgentThread extends DurableObject<Env> {
   private async runTurn(
     prompt: string,
     modelId: string | undefined,
+    arm: Arm,
     rejectedTo: WebSocket,
   ): Promise<void> {
     // The key lives in the DO's env and nowhere else. It is read here, held in
@@ -792,9 +781,9 @@ export class AgentThread extends DurableObject<Env> {
       getApiKey: () => apiKey,
       sessionId: this.tenantId,
       initialState: {
-        systemPrompt: SYSTEM_PROMPT,
+        systemPrompt: SYSTEM_PROMPTS[arm],
         model,
-        tools: this.buildTools(),
+        tools: this.buildTools(arm),
         // The context for this turn comes out of SQLite, not out of memory. A
         // cold Durable Object — first request after a restart, an eviction, or
         // a redeploy — reconstructs the whole conversation here.

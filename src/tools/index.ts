@@ -1,4 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { type Arm, DEFAULT_ARM } from "../arm";
 import type { RunJsResult } from "../code-mode";
 import type { FileStore } from "../fs";
 import { createFileTools, FILE_TOOL_NAMES } from "./files";
@@ -74,10 +75,17 @@ export function createThreadTools(
   fs: FileStore,
   recordEcho: (text: string) => number,
   runSandbox: (code: string, input?: string) => Promise<RunJsResult>,
+  arm: Arm = DEFAULT_ARM,
 ): AgentTool<any>[] {
+  // feat-019's arm B. Not a subset produced by filtering the array below: a
+  // filter would keep working if a tool were added and would silently widen
+  // the arm. The two surfaces are written out, so adding a tool to arm A is a
+  // decision about arm A only.
+  if (arm === "code") return [createRunJsTool(runSandbox, "code")];
+
   return [
     ...createFileTools(fs),
-    createRunJsTool(runSandbox),
+    createRunJsTool(runSandbox, "tools"),
     createEchoTool(recordEcho),
   ];
 }

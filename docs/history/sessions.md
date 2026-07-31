@@ -2426,3 +2426,156 @@ Arm B. `SuiteResult.arm` still has one value. Every number this session produced
 is arm A, one model, one deployment; the suite's *portability* to arm B is
 asserted by unit tests over the task files and has not been demonstrated by
 running one, because there is nothing to run yet. That is feat-019.
+
+---
+
+# Session 19 — feat-019, the headline comparison
+
+The project's original question, finally measured: **does a constrained,
+explicitly-typed tool surface beat an open-ended code sandbox, and does the gap
+widen on smaller models?** The answer is no, and there is no gap to widen.
+
+## What was built
+
+Arm B did not exist at the start of the session. The arm became a first-class
+value (`src/arm.ts`) carried through every layer it crosses — the socket frame,
+the tool registry, the system prompt, the results file, the eval thread id — so
+that a number can never be recorded without the surface that produced it. An
+unrecognised arm is refused at every one of those layers rather than defaulted,
+because `--arm tool` silently measuring arm A into arm B's column is the single
+error the comparison could not survive.
+
+`evals/stats.ts` and `evals/compare.ts` were written **before the sweep ran**,
+the same discipline feat-018 applied to its checkers: the tests the comparison
+is allowed to quote were fixed before there were any numbers to choose them for.
+
+## The result
+
+540 runs, k = 6, two arms, three tiers, deployed version `9efdd436`. Arm A
+(curated tools) 77 / 87 / 92 %; arm B (`run_js` alone) 82 / 89 / 94 %. Every gap
+inside a 4-task noise band; sign tests p = 0.73, 1.00, 1.00; nothing survives
+Holm. **The two arms performed the same.** The one difference outside the noise
+is cost: arm B is **2.59× cheaper in tokens**, because nine tool schemas ride in
+the context of every provider request and one does not.
+
+The hypothesis predicted the constrained arm would pull ahead as models got
+weaker. The largest gap is on the weakest tier and points the other way.
+
+## Three corrections, and what each cost
+
+**1. `glm-4.5-air` still aliases to `glm-4.7`.** Re-probed before anything was
+spent. `glm-5-turbo` replaced it. `glm-4.5` also pins but has no entry in pi's
+model store, so its context numbers would have had to be invented; a bisect
+against `Prompt 超长` was started to measure them and abandoned as a side quest.
+
+**2. ⚠️ The sweep was launched on an unmeasured provider number and had to be
+thrown away.** `MODEL_CONCURRENCY` held z.ai's *published* per-model limits and
+said so honestly. The first sweep ran three models as parallel processes on the
+theory that the budget is per model. 59 of `glm-5.2`'s 75 arm-A runs came back
+429, **and so did most runs of the two models sitting at concurrency 1** — which
+is what proved the budget is account-wide. `scripts/concurrency-probe.ts` then
+measured the truth: `glm-4.7` is published at 1 and tolerates 6; `glm-5.2` is
+published at 10 and fails at 10; the real ceiling is 8–9, shared. Cost: about
+190 000 tokens and 25 minutes, all discarded. The lesson is narrower than
+"project harder" — a *provider* number that gates a measurement is a provider
+claim, and this repository already had a rule that provider claims are measured
+before they are relied on. `scripts/model-probe.ts` existed because of that rule.
+Its sibling should have been written first.
+
+**3. k went 5 → 6 because of a flaw in the analysis, found before the data.**
+`compare.ts` was dry-run over *synthetic* results, and the dry run showed that a
+per-task claim must clear Holm at 0.05/14 = 0.00357 while the best a task can
+produce at k=5 is 0.0079. At k=5 **no individual task could ever have been
+reported as significant**, whatever the data — the per-task test was dead on
+arrival. k=6 gives 0.0022. The k=5 sweep was stopped nine runs in and nothing
+from it was read.
+
+## The fairness check
+
+The second risk T4.3 names is testing the hypothesis you want. Care taken while
+writing a prompt is not observable afterwards, so it was made structural:
+`test/arm.test.ts` asserts the two system prompts are the same prompt with one
+clause swapped per sentence, that the whole `ctx` contract is a shared constant
+byte-identical across arms, and that neither prompt encodes feat-018's
+trailing-newline lesson. Arm A's prompt is frozen at what feat-005 wrote.
+
+Then every one of arm B's four lost task-cells was read rather than assumed, and
+so were its wins. Losses trace to the surface — `ctx.fs.write` is a whole-file
+overwrite where `edit_file` is surgical, and `ctx.fs.list` is direct children
+only where arm A has `glob` and `grep`. Wins trace to the same fact inverted:
+code that builds a file gets the bytes right more often than a model typing them
+into a tool argument. Neither direction is a prompt artefact.
+
+## What feat-018 warned about, honoured
+
+`split-manifest` still fails in **both** arms on the same missing trailing
+newline, on every tier, and therefore ties in every column. feat-018 said its
+four non-perfect tasks were partly one measurement taken three times and that
+feat-019 must not read an arm total as that many independent competences. It
+does not.
+
+---
+
+## Superseded from `progress.md` and `session-handoff.md` (moved, not deleted)
+
+These sections described feat-016 and feat-017 while they were the recent work.
+They are moved here to keep the startup files to state. **One claim in them is
+now false and is corrected in the startup files:** feat-017's "Concurrency is per
+model and one tier is 1" — see correction 2 above.
+
+### What feat-017 established, and the one thing it invalidated (from `progress.md`)
+
+- **z.ai aliases `glm-4.5-air` to `glm-4.7`, silently.** The id is listed by the
+  endpoint's own `GET /models`, is accepted without error, and answers as
+  something else — reproduced three times, on both transports. An id that is
+  genuinely unknown is refused (code 1211); one outside the plan is refused
+  differently (code 1113); this one is refused by neither.
+- **The harness caught that in situ, not synthetically.** A `glm-4.5-air` run
+  reported `!! served glm-4.7` and exited 1 — but the row still read `pass`. The
+  task succeeded and the *measurement* was invalid; those are kept apart.
+- **`k` repetitions are the unit.** Default `k = 3`; every table prints its `k`
+  and its `n`.
+- **Both guards were broken on purpose and seen to fire.** A temporary control
+  whose only assertion was satisfiable reported `XPASS` and exit 1.
+- **Cost is tokens, and no dollar column exists.** A unit test asserts it.
+- **Deploys are not atomic, now with a ratio.** `/health` reports the
+  `version_metadata` id. Right after a deploy, **23 of 25 requests hit the new
+  version and 2 did not**; 25/25 twenty seconds later. Poll it before measuring.
+
+### What feat-016 established about the sandbox's bounds (from `progress.md`)
+
+- **The platform already bounded CPU**, so the feature is thinner than planned
+  and says so. `limits: { cpuMs: 5000 }` tightens and *names* that bound.
+- **A loop that yields was not bounded at all** — past 240 013 ms untouched. That
+  is what the 20 000 ms wall clock closes, and why "the platform handles it" was
+  the wrong conclusion from the CPU result alone.
+- **`ctx.log` survives a killed run and `console.log` does not.**
+- **`ctx.fs` is bounded in bytes**, 4 MiB per call and 32 MiB per execution,
+  against a budget the *Durable Object* owns — a loop asking
+  `env.host.capabilities()` for a fresh capability every pass still stopped at
+  exactly 33 554 432 bytes. The per-call cap sits above the 1 MiB spillover
+  threshold on purpose; lowering it deletes feat-015's evidence.
+
+### What feat-017 measured, and the one thing it invalidated (from `session-handoff.md`)
+
+**`bun run evals` works and is honest about what it is a table of.** 3 tasks ×
+k=3 = 9 runs against deployed `69f380bd-5c12-44f7-96c8-a9aadac62599`, 70.2 s
+wall, 58 794 tokens, both scored tasks 3/3, negative control 0/3 (`xfail`),
+exit 0.
+
+- **z.ai aliases `glm-4.5-air` to `glm-4.7`, silently — so T4.3's model list is
+  wrong as written.** Reproduced three times, on both transports.
+- **The harness reads the served model back on every run and fails loudly.**
+  `WireEvent`'s `done` carries `ServedModel { requested, served[], pinned }`.
+  Proven in situ: a `glm-4.5-air` run printed `!! served glm-4.7` and exited 1.
+  **The row still read `pass`.** pi-ai sets `responseModel` only on a mismatch,
+  so "absent means echoed" is safe only because `scripts/model-probe.ts` measured
+  that z.ai sends the field at all.
+- **`k` repetitions are the unit of measurement, not single runs.**
+- **~~Concurrency is per model and one tier is 1.~~ FALSE — corrected by
+  feat-019.** `MODEL_CONCURRENCY` held z.ai's published limits, 5 / 1 / 10, and
+  said in the code that they were published rather than measured. They are wrong
+  in both directions and the limit is not per model. See correction 2 above.
+- **Cost is tokens.** No dollar column, no computed estimate.
+- **Deploys are not atomic, now with a ratio.** 23 of 25 requests returned the
+  new version right after deploying; 25/25 twenty seconds later.

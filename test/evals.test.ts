@@ -283,9 +283,9 @@ describe("run isolation", () => {
   test("no two runs of a task share a thread id", () => {
     const task = { id: "t" } as EvalTask;
     const ids = new Set([
-      threadIdFor(task, 1, "s1"),
-      threadIdFor(task, 2, "s1"),
-      threadIdFor(task, 1, "s2"),
+      threadIdFor(task, 1, "s1", "tools"),
+      threadIdFor(task, 2, "s1", "tools"),
+      threadIdFor(task, 1, "s2", "tools"),
     ]);
     // A shared thread means the second run starts with the first run's files
     // already written and its transcript already in context — a pass that
@@ -294,8 +294,19 @@ describe("run isolation", () => {
   });
 
   test("two tasks never collide in the same invocation", () => {
-    expect(threadIdFor({ id: "a" } as EvalTask, 1, "s")).not.toBe(
-      threadIdFor({ id: "b" } as EvalTask, 1, "s"),
+    expect(threadIdFor({ id: "a" } as EvalTask, 1, "s", "tools")).not.toBe(
+      threadIdFor({ id: "b" } as EvalTask, 1, "s", "tools"),
+    );
+  });
+
+  test("the two arms never collide, even launched in the same second", () => {
+    // feat-019 runs the arms as separate processes and `stamp` is
+    // second-resolution. Without the arm in the id, arm B's turn would land in
+    // the Durable Object that already holds arm A's files and transcript —
+    // which reads as an implausibly strong arm B, not as an error.
+    const task = { id: "t" } as EvalTask;
+    expect(threadIdFor(task, 1, "same-second", "tools")).not.toBe(
+      threadIdFor(task, 1, "same-second", "code"),
     );
   });
 });

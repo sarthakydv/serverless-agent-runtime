@@ -10,6 +10,8 @@
  * the discriminated `type` field that was put here for it.
  */
 
+import { type Arm, ARMS, isArm } from "./arm";
+
 /** A frame the client sent. */
 export type ClientMessage =
   | {
@@ -17,6 +19,16 @@ export type ClientMessage =
       prompt: string;
       /** Optional model id; `resolveModel` rejects unknown ids rather than falling back. */
       model?: string;
+      /**
+       * feat-019 — which tool surface this turn runs with. Defaults to
+       * {@link DEFAULT_ARM}, so every client written before this field existed
+       * keeps getting the surface it was written against.
+       *
+       * Refused rather than defaulted when it is present and unrecognised. A
+       * typo silently falling back to `tools` would put arm A's numbers in arm
+       * B's column, which is the one mistake a comparison cannot survive.
+       */
+      arm?: Arm;
     }
   | {
       /**
@@ -60,7 +72,7 @@ export function parseClientMessage(
     return { ok: false, error: "frame must be a JSON object" };
   }
 
-  const { type, prompt, model, lastSeq } = body as Record<string, unknown>;
+  const { type, prompt, model, arm, lastSeq } = body as Record<string, unknown>;
 
   if (type === "resume") {
     // An integer, because it is compared against a SQLite AUTOINCREMENT
@@ -91,8 +103,20 @@ export function parseClientMessage(
     return { ok: false, error: "`model` must be a string" };
   }
 
+  if (arm !== undefined && !isArm(arm)) {
+    return {
+      ok: false,
+      error: `\`arm\` must be one of ${ARMS.join(", ")}; got ${JSON.stringify(arm)}`,
+    };
+  }
+
   return {
     ok: true,
-    message: model === undefined ? { type, prompt } : { type, prompt, model },
+    message: {
+      type,
+      prompt,
+      ...(model === undefined ? {} : { model }),
+      ...(arm === undefined ? {} : { arm }),
+    },
   };
 }

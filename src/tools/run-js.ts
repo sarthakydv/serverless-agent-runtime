@@ -1,5 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
+import { type Arm, DEFAULT_ARM } from "../arm";
 import type { RunJsResult } from "../code-mode";
 import { INCOMPLETE_PREFIX } from "./files";
 
@@ -115,35 +116,122 @@ export const NO_OUTPUT_NOTE =
   "your function returned nothing and printed nothing, so this call produced " +
   "no information. Return a value, or console.log what you want to see.";
 
-const runJsSchema = Type.Object({
-  code: Type.String({
-    description:
-      "JavaScript module source. It must have a default export that is a " +
-      "function; it is called as fn(input, ctx) and its return value is sent " +
-      "back to you (it may be async). Standard JavaScript only — no TypeScript " +
-      "type annotations, no imports, no require. `ctx` gives you the same " +
-      "filesystem the file tools use: `await ctx.fs.read(path)` returns the " +
-      "text or null, `await ctx.fs.write(path, text)`, `await " +
-      "ctx.fs.list(dir)`, `await ctx.fs.remove(path)`. `await " +
-      "ctx.http.fetch(url)` does a GET, but only to allow-listed origins and it " +
-      "will throw for anything else. `await ctx.log.info(...)` (also .warn and " +
-      ".error) writes a line into the server's log. EVERY ctx call is " +
-      "asynchronous and you must await it — work you do not await is discarded " +
-      "when your function returns, with no error. Plain `fetch()` does not work " +
-      "— use ctx.http. console.log/warn/error output is captured and returned. " +
-      "Each call gets a brand new sandbox, so nothing you define survives to " +
-      "the next call, but files written through ctx.fs do.",
-  }),
-  input: Type.Optional(
-    Type.String({
-      description:
-        "Text handed to your function as its first argument. Useful for data " +
-        "that is not in a file, or for passing a string you already read " +
-        "rather than pasting it into `code`, which avoids escaping mistakes. " +
-        "If you need structured data, pass JSON and parse it inside.",
+/**
+ * feat-019 — how the two arms' copies of this tool differ, and how little.
+ *
+ * Arm B is `run_js` alone, so this tool's own text is the whole of what arm B
+ * is told about its surface. If arm B loses because *this string* is worse than
+ * arm A's seven file-tool descriptions put together, the headline is an
+ * artefact of this file rather than a fact about tool surfaces.
+ *
+ * So the two copies are built from the same constants and differ in exactly
+ * two clauses, each of which would be **false** in the other arm:
+ *
+ * - `CTX_FS_PHRASE` — arm A can say "the same filesystem the file tools use",
+ *   because arm A has file tools. Arm B cannot.
+ * - `SURFACE_SENTENCE` — arm A says what else `run_js` is good for alongside
+ *   the file tools; arm B says that there are none.
+ *
+ * Everything else — the whole `ctx.fs` / `ctx.http` / `ctx.log` contract, the
+ * await rule, the freshness rule, the `input` parameter — is one shared string
+ * and is byte-identical across arms. `test/arm.test.ts` asserts that, so the
+ * two descriptions cannot drift apart in a later edit without a test failing.
+ */
+const CTX_FS_PHRASE: Record<Arm, string> = {
+  tools: "`ctx` gives you the same filesystem the file tools use: ",
+  code: "`ctx` gives you this thread's filesystem: ",
+};
+
+/** Shared, and identical in both arms. The contract, not the framing. */
+const CODE_PARAM_BODY =
+  "`await ctx.fs.read(path)` returns the " +
+  "text or null, `await ctx.fs.write(path, text)`, `await " +
+  "ctx.fs.list(dir)`, `await ctx.fs.remove(path)`. `await " +
+  "ctx.http.fetch(url)` does a GET, but only to allow-listed origins and it " +
+  "will throw for anything else. `await ctx.log.info(...)` (also .warn and " +
+  ".error) writes a line into the server's log. EVERY ctx call is " +
+  "asynchronous and you must await it — work you do not await is discarded " +
+  "when your function returns, with no error. Plain `fetch()` does not work " +
+  "— use ctx.http. console.log/warn/error output is captured and returned. " +
+  "Each call gets a brand new sandbox, so nothing you define survives to " +
+  "the next call, but files written through ctx.fs do.";
+
+const CODE_PARAM_HEAD =
+  "JavaScript module source. It must have a default export that is a " +
+  "function; it is called as fn(input, ctx) and its return value is sent " +
+  "back to you (it may be async). Standard JavaScript only — no TypeScript " +
+  "type annotations, no imports, no require. ";
+
+const INPUT_PARAM_DESCRIPTION =
+  "Text handed to your function as its first argument. Useful for data " +
+  "that is not in a file, or for passing a string you already read " +
+  "rather than pasting it into `code`, which avoids escaping mistakes. " +
+  "If you need structured data, pass JSON and parse it inside.";
+
+function runJsSchemaFor(arm: Arm) {
+  return Type.Object({
+    code: Type.String({
+      description: CODE_PARAM_HEAD + CTX_FS_PHRASE[arm] + CODE_PARAM_BODY,
     }),
-  ),
-});
+    input: Type.Optional(Type.String({ description: INPUT_PARAM_DESCRIPTION })),
+  });
+}
+
+type RunJsSchema = ReturnType<typeof runJsSchemaFor>;
+
+/** The one sentence in the tool description that names the rest of the arm. */
+const SURFACE_SENTENCE: Record<Arm, string> = {
+  tools:
+    "Use it for anything that has to be exact — arithmetic, counting, " +
+    "parsing, sorting, aggregating — instead of working it out in your head, " +
+    "and for file work that would take several tool calls. ",
+  code:
+    "Use it for anything that has to be exact — arithmetic, counting, " +
+    "parsing, sorting, aggregating — instead of working it out in your head, " +
+    "and for every file operation, because it is the only tool you have. ",
+};
+
+const CTX_FS_LINE: Record<Arm, string> = {
+  tools:
+    "`ctx.fs` is this thread's filesystem — the same files the file tools " +
+    "see. ",
+  code:
+    "`ctx.fs` is this thread's filesystem and the only way to reach it — " +
+    "there is no read, write, search or delete tool. ",
+};
+
+/** Shared, and identical in both arms. */
+const DESCRIPTION_OPEN =
+  "Run JavaScript you write in a fresh, isolated sandbox and get its " +
+  "result back. ";
+const DESCRIPTION_MIDDLE =
+  "Write a module with a default-export function; it is called as " +
+  "fn(input, ctx) and whatever it returns comes back to you, along with " +
+  "everything it logged. ";
+const DESCRIPTION_CLOSE =
+  "If it throws, you get the error message and stack so you can fix the code " +
+  "and run it again.";
+
+function descriptionFor(arm: Arm): string {
+  return (
+    DESCRIPTION_OPEN +
+    SURFACE_SENTENCE[arm] +
+    DESCRIPTION_MIDDLE +
+    CTX_FS_LINE[arm] +
+    DESCRIPTION_CLOSE
+  );
+}
+
+export {
+  CODE_PARAM_BODY,
+  CODE_PARAM_HEAD,
+  descriptionFor,
+  DESCRIPTION_CLOSE,
+  DESCRIPTION_MIDDLE,
+  DESCRIPTION_OPEN,
+  INPUT_PARAM_DESCRIPTION,
+  runJsSchemaFor,
+};
 
 /**
  * `runSandbox` is the Durable Object's own method, passed in rather than
@@ -158,22 +246,14 @@ const runJsSchema = Type.Object({
  */
 export function createRunJsTool(
   runSandbox: (code: string, input?: string) => Promise<RunJsResult>,
-): AgentTool<typeof runJsSchema, RunJsResult> {
+  arm: Arm = DEFAULT_ARM,
+): AgentTool<RunJsSchema, RunJsResult> {
   return {
     name: "run_js",
     executionMode: "sequential",
     label: "run js",
-    description:
-      "Run JavaScript you write in a fresh, isolated sandbox and get its " +
-      "result back. Use it for anything that has to be exact — arithmetic, " +
-      "counting, parsing, sorting, aggregating — instead of working it out in " +
-      "your head, and for file work that would take several tool calls. Write " +
-      "a module with a default-export function; it is called as fn(input, ctx) " +
-      "and whatever it returns comes back to you, along with everything it " +
-      "logged. `ctx.fs` is this thread's filesystem — the same files the file " +
-      "tools see. If it throws, you get the error message and stack so you can " +
-      "fix the code and run it again.",
-    parameters: runJsSchema,
+    description: descriptionFor(arm),
+    parameters: runJsSchemaFor(arm),
     async execute(_toolCallId, { code, input }) {
       if (code.trim().length === 0) {
         // Tool misuse rather than a sandbox failure: no isolate was created and

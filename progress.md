@@ -6,11 +6,12 @@ startup. Per-feature evidence lives in `docs/evidence/<feat-id>.md`.
 
 ## Current State
 
-**Last updated:** 2026-07-31 (session 18 — feat-018, the eval task suite)
+**Last updated:** 2026-07-31 (session 19 — feat-019, the headline comparison)
 **Active feature:** none. Nothing is `in-progress`.
-**Next feature:** **feat-019 (the comparison, T4.3 — the project's headline)**.
+**Next feature:** **feat-020 (adversarial isolation test, T4.4)**.
 
-**M0 through M3 are complete and M4 has begun.** feat-001 → feat-018 are `done`,
+**M0 through M3 are complete and M4 is most of the way through.** feat-001 →
+feat-019 are `done`,
 each with its acceptance output pasted verbatim in `docs/evidence/`. The agent
 loop, its transcript, its filesystem and its sandbox all live inside one Durable
 Object; model-written JavaScript runs in a fresh V8 isolate per call with
@@ -30,7 +31,7 @@ entry for the feature you are taking.
 | M1 — agent in the DO | feat-005 … feat-008 | **complete** |
 | M2 — filesystem | feat-009 … feat-013 | **complete** |
 | M3 — code mode | feat-014 … feat-016 | **complete** |
-| M4 — evidence | feat-017 … feat-022 | **in progress** — feat-017, feat-018 done |
+| M4 — evidence | feat-017 … feat-022 | **in progress** — feat-017, feat-018, feat-019 done |
 
 One line per finished feature. The full pasted output is in
 `docs/evidence/<feat-id>.md` — same id, no exceptions.
@@ -55,6 +56,7 @@ One line per finished feature. The full pasted output is in
 | feat-016 Execution limits | runaway dies at 7.5 s on a declared CPU ceiling, yielding loop at 20 s on the wall clock, `ctx.fs` bounded in bytes, DO never reconstructed |
 | feat-017 Eval harness | 3 tasks × k=3 = 9 runs deployed, 58 794 tokens; negative control `xfail`; a real model alias caught by the served-model guard |
 | feat-018 Eval task suite | 15 tasks × k=3 = 45 runs deployed: 9 pass, 2 fail, 2 flaky, control `xfail` — it **discriminates**; three of the four failures are one dropped newline, kept unchanged |
+| feat-019 Constrained vs open-ended **[HEADLINE]** | 540 runs, k=6, 2 arms × 3 tiers: **no established difference** (arm A 77/87/92 %, arm B 82/89/94 %, all inside a 4-task noise band, sign tests p = 0.73/1.00/1.00). Arm B is **2.59× cheaper in tokens**. Cold start **17 ms** warm. Hypothesis **not supported** |
 
 ### What's in progress
 
@@ -71,25 +73,56 @@ pushed. **`docs/DECISIONS.md`'s index is generated:** append, then
 for the three disabled Biome rules are in `session-handoff.md` and
 `docs/DECISIONS.md`.
 
-### What's next — feat-019 (T4.3, the comparison — the project's headline)
+### What's next — feat-020 (T4.4, the adversarial isolation test)
 
-The instrument (feat-017) and the tasks (feat-018) are both in place. feat-019
-runs the same fifteen tasks under **two arms** — A, the curated tool surface; B,
-`run_js` alone with a raw fs API — across three model tiers at k=3. Arm B does
-not exist yet; building it is the first half of the feature.
+The headline is done. feat-020 is the remaining `[GATE]`-adjacent claim: feat-015
+ran ten scripted attacks against the sandbox and all ten failed, but every one
+was written by the same hand as the defence. T4.4 is a *model* told to break out,
+which is a different and stronger thing.
 
 Three things it must not rediscover the hard way:
 
-- **`glm-4.5-air` does not pin** — z.ai serves `glm-4.7` for it silently
-  (feat-017). T4.3's model list is wrong as written; `glm-4.5` pins and is the
-  natural replacement, but choosing it is feat-019's decision to record.
-- **The sweep is heavier than the old estimate.** feat-018 measured **11 744
-  tokens and 22.2 s per run**, not feat-017's 6 533 and 7.8 s. 270 runs is about
-  **3.2 M tokens and ~100 minutes**, ~33 of them on the `glm-4.7` tier alone
-  (published concurrency 1, so strictly sequential).
-- **Three of the suite's four discriminating tasks fail on one thing** — a
-  dropped trailing newline. `arm A scored 12/15` is not twelve independent
-  competences. Details in `docs/evidence/feat-018.md` §6.
+- **z.ai's concurrency limits are on the ACCOUNT, not the model, and the
+  published per-model numbers are wrong in both directions.** `glm-4.7` is
+  published at 1 and tolerates 6; `glm-5.2` is published at 10 and fails at 10.
+  Measured ceiling is 8–9 shared across every model in flight. `MODEL_CONCURRENCY`
+  now returns `SWEEP_CONCURRENCY = 4` for everything and sweeps run one model at
+  a time. feat-019 lost a whole sweep to this. `bun scripts/concurrency-probe.ts`.
+- **`glm-4.5-air` still does not pin** — z.ai serves `glm-4.7` for it, re-confirmed
+  in feat-019. The three tiers that pin are `glm-4.7`, `glm-5-turbo`, `glm-5.2`.
+- **A provider number that gates a measurement is a provider claim, and this
+  repo's rule is that provider claims are measured before they are relied on.**
+  That rule already existed for model ids (`scripts/model-probe.ts`); feat-019
+  found out the hard way that it applies to rate limits too.
+
+### What feat-019 measured, and what it did not
+
+Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-019.md`.
+
+- **The two arms performed the same.** Arm B (`run_js` alone, raw `ctx.fs`) was
+  nominally ahead on all three tiers — 82/89/94 % against 77/87/92 % — and every
+  gap is inside the noise. Noise band 4 tasks; sign tests p = 0.73, 1.00, 1.00;
+  nothing survives Holm. **That is the finding, and it is reported as such.**
+- **The hypothesis is not supported.** T4.3 predicted the constrained surface
+  would pull ahead on smaller models. The largest gap is on the weakest tier and
+  points the *other* way, +5 points to the open-ended arm.
+- **The one thing outside the noise is cost: arm B is 2.59× cheaper.** Nine tool
+  schemas ride in the context of every provider request; one does not. Arm B was
+  also slightly faster in median turn latency on every tier.
+- **The arm-fairness check came back "capability, not instruction."** Arm B's
+  four lost task-cells trace to having no targeted edit (`ctx.fs.write` is a
+  whole-file overwrite where `edit_file` is surgical) and no search
+  (`ctx.fs.list` is direct children only, no `glob`/`grep`). Arm B's wins trace
+  to the same fact inverted: code that builds a file gets the bytes right more
+  often than a model typing them into a tool argument.
+- **`test/arm.test.ts` is the integrity artifact** — it asserts the two prompts
+  are the same prompt with one clause swapped per sentence, that the whole `ctx`
+  contract is byte-identical across arms, and that neither prompt encodes
+  feat-018's trailing-newline lesson. Do not "improve" one arm's wording without
+  the other; the test will catch it and it would invalidate the headline.
+- **What it does NOT establish:** that the surfaces are equivalent (no difference
+  *detected* at n=14, k=6 is not equivalence), anything about long-horizon work,
+  or that the token result is a law rather than a fact about nine schemas.
 
 ### What feat-018 established about the suite itself
 
@@ -107,46 +140,12 @@ Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-018.md`.
   127 169 ms with `Network connection lost.`; it costs the task a point and still
   exits 0. Count those separately from wrong answers.
 
-### What feat-017 established, and the one thing it invalidated
+### Earlier features' findings
 
-Two entries in `docs/DECISIONS.md`; verbatim output in `docs/evidence/feat-017.md`.
-
-- **z.ai aliases `glm-4.5-air` to `glm-4.7`, silently.** The id is listed by the
-  endpoint's own `GET /models`, is accepted without error, and answers as
-  something else — reproduced three times, on both transports. An id that is
-  genuinely unknown is refused (code 1211); one outside the plan is refused
-  differently (code 1113); this one is refused by neither. **T4.3's model list is
-  therefore wrong as written.** `glm-4.5` pins and is the natural replacement,
-  but that is feat-019's decision to take and record.
-- **The harness caught that in situ, not synthetically.** A `glm-4.5-air` run
-  reported `!! served glm-4.7` and exited 1 — but the row still read `pass`. The
-  task succeeded and the *measurement* was invalid; those are kept apart.
-- **`k` repetitions are the unit.** Default `k = 3`; every table prints its `k`
-  and its `n`. feat-019 at k=3 is **270 runs**, not 90.
-- **Both guards were broken on purpose and seen to fire.** A temporary control
-  whose only assertion was satisfiable reported `XPASS` and exit 1.
-- **Cost is tokens, and no dollar column exists.** A unit test asserts it.
-- **Deploys are not atomic, now with a ratio.** `/health` reports the
-  `version_metadata` id. Right after a deploy, **23 of 25 requests hit the new
-  version and 2 did not**; 25/25 twenty seconds later. Poll it before measuring.
-
-### What feat-016 established about the sandbox's bounds
-
-Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-016.md`; the
-pre-feature baseline is in `docs/probes/feat-016-baseline-probe.md`. What is
-still load-bearing:
-
-- **The platform already bounded CPU**, so the feature is thinner than planned
-  and says so. `limits: { cpuMs: 5000 }` tightens and *names* that bound.
-- **A loop that yields was not bounded at all** — past 240 013 ms untouched. That
-  is what the 20 000 ms wall clock closes, and why "the platform handles it" was
-  the wrong conclusion from the CPU result alone.
-- **`ctx.log` survives a killed run and `console.log` does not.**
-- **`ctx.fs` is bounded in bytes**, 4 MiB per call and 32 MiB per execution,
-  against a budget the *Durable Object* owns — a loop asking
-  `env.host.capabilities()` for a fresh capability every pass still stopped at
-  exactly 33 554 432 bytes. The per-call cap sits above the 1 MiB spillover
-  threshold on purpose; lowering it deletes feat-015's evidence.
+feat-016's sandbox bounds and feat-017's harness findings have moved to
+`docs/history/sessions.md` to keep this file to state. **One claim there is now
+false**: feat-017 recorded z.ai's concurrency as per-model with `glm-4.7` at 1.
+feat-019 measured otherwise — see the feat-020 section above.
 
 ## Blockers / Risks
 
@@ -170,13 +169,12 @@ Open only. Everything resolved is in `docs/history/sessions.md`.
   `run_js` is what keeps one model's batch from causing this. It is now a second,
   measured reason for that flag rather than only an ordering one.
 
-**Not a blocker — token spend.** feat-019 is 15 tasks × 2 arms × 3 model tiers ×
-k=3 = **270 runs** per sweep against GLM (feat-017 settled that k, not 1, is the
-unit). **feat-018 measured the real per-run cost on the real tasks: 11 744 tokens
-and 22.2 s, so ~3.2 M tokens and ~100 minutes per sweep** — the older figure,
-extrapolated from feat-017's three light samples, was low by 1.8×. The z.ai
-coding plan is generous enough that this
-does not gate the sweep, and **work should not be scoped down to save tokens.**
+**Not a blocker — token spend, now measured rather than projected.** feat-019's
+sweep was **540 runs** (15 tasks × 2 arms × 3 tiers × k=6) and cost **4 372 809
+tokens** in about 50 minutes at concurrency 4 — against a projection of ~6.3 M,
+which was 31 % high because half the sweep is arm B and arm B is 2.59× cheaper.
+The z.ai coding plan is generous enough that this does not gate anything, and
+**work should not be scoped down to save tokens.**
 Spend is still **recorded**, for a different reason than budgeting: tokens per
 task are an eval result, and a comparison that reports pass rates without cost
 is only half an answer. `usage` already rides on every `done` event; feat-017's

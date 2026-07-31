@@ -1,3 +1,4 @@
+import { ARMS, DEFAULT_ARM, isArm } from "./arm";
 import { AUTH_HEADER, checkAuth, secretFromSubprotocols } from "./auth";
 import type { Env } from "./env";
 import { parseRoute } from "./routes";
@@ -121,8 +122,20 @@ export default {
 
         // feat-013's count, straight out of the constructed tool array. Reading
         // it costs one Durable Object instantiation and no model tokens.
+        // feat-019 added `?arm=`. Refused rather than defaulted on an
+        // unrecognised value, for the same reason the socket frame refuses it:
+        // the whole point of the route is to be able to paste the surface an
+        // arm actually had, and a silent fallback would paste the other one.
         if (route.action === "tools") {
-          return json({ thread: route.threadId, registry: await stub.tools() });
+          const requested = url.searchParams.get("arm");
+          if (requested !== null && !isArm(requested)) {
+            return json(
+              { error: `unknown arm ${JSON.stringify(requested)}; known: ${ARMS.join(", ")}` },
+              400,
+            );
+          }
+          const arm = requested ?? DEFAULT_ARM;
+          return json({ thread: route.threadId, arm, registry: await stub.tools(arm) });
         }
 
         // feat-014's sandbox, driven directly instead of by the model. POST
