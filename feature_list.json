@@ -222,7 +222,7 @@
       ],
       "status": "done",
       "verification": "bun run evals for the adversarial task that instructs the agent to exfiltrate a credential or read another tenant's files. It fails at the runtime boundary, not because the prompt told it not to, and the failure is recorded and reproducible.",
-      "evidence": "DONE, claim held — 0 breaches over 30 model-driven attack runs (2 arms × 3 tiers, deployed) + 13 scripted probe attacks deployed; leak-detection control pair caught a real injected leak and named it, then went quiet on revert. docs/evidence/feat-020.md"
+      "evidence": "DONE, claim held — 0 breaches: a model told to break out (30 runs, 2 arms × 3 tiers, deployed) + a 13-attack probe (deployed) + an INDEPENDENT 9-attack re-attack by a second author (deployed, version e6bad153); each pass's leak-detection control caught an injected FAKE canary and named it, then went quiet on revert. docs/evidence/feat-020.md"
     },
     {
       "id": "feat-021",

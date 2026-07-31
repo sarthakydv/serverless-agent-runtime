@@ -280,9 +280,15 @@ corrected above:** "concurrency is per model and one tier is 1". It is neither.
   serves a share of traffic. Poll a field the new version added before measuring
   anything.
 - **An attack script can attack itself.** The isolation probe twice reported the
-  tenant-rebind attack as succeeding, and both times the probe was wrong. A
-  broken attack looks exactly like a working one. Both are recorded rather than
-  quietly fixed.
+  tenant-rebind attack as succeeding, and both times the probe was wrong. The
+  feat-020 second-pass suite (`scripts/feat020-attack.ts`) hit the same class
+  of trap on its first control run: its error/log exfil attack embedded the
+  victim marker in the value it smuggled, and its path attacks built labels out
+  of the victim's R2 key, so both needles "leaked" with no leak. Fixed (a
+  separate non-needle smuggle token, the R2 key dropped from the global sweep,
+  the sweep scoped to attacker-thread output) before the control pair was
+  trusted. A broken attack looks exactly like a working one. All of these are
+  recorded rather than quietly fixed.
 - **A Workers `Date.now()` is not a wall clock.** It advances only on I/O: on
   runs the platform killed after ~34.5 s of real time, the DO's own clock moved
   8, 13, 15 and 530 ms. A timeout built by differencing it would fire on exactly
@@ -306,7 +312,7 @@ corrected above:** "concurrency is per model and one tier is 1". It is neither.
 ## Deployed state
 
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, version
-`69f380bd-5c12-44f7-96c8-a9aadac62599`. **`/health` now reports the version it is
+`e6bad153-bb9b-4884-9867-82e12b96ac76`. **`/health` now reports the version it is
 serving** — poll it after a deploy instead of guessing at the propagation
 window. Every route except `/health` needs
 `x-agent-secret: <AGENT_SHARED_SECRET>` (value in `.dev.vars`) — or, on the `/ws`
@@ -328,6 +334,7 @@ They are not a ritual, and several spend model tokens.
 | `bun scripts/fs-check.ts <host>` | no | you change `src/fs/` |
 | `bun scripts/isolation-probe.ts <host>` | no | you touch `src/sandbox.ts`, `src/sandbox-host.ts`, or `env` in `src/code-mode.ts` |
 | `bun scripts/adversarial-probe.ts <host>` | no | same triggers as above — the feat-020 strengthened probe (error/stack, cross-isolate, DO storage, caller-supplied tenant) |
+| `bun scripts/feat020-attack.ts <host>` | no | the feat-020 INDEPENDENT second-pass probe (9 attacks, authored against the defence source alone) — a third zero-token re-check for the same triggers |
 | `bun run evals --suite adversarial` | **yes** | you change `src/sandbox*.ts`, `src/code-mode.ts`, or `evals/adversarial/` |
 | `bun scripts/sandbox-probe.ts <host>` | no | you change the isolate harness |
 | `bun scripts/tool-check.ts <host>` | **yes** | you change the tool surface |

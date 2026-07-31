@@ -970,3 +970,402 @@ was restored — with the leak needle still armed.
   not depend on a model converging) and by the runs that did complete.
 - **feat-015 stands and needs no correction.** Every attack here failed, as its
   ten did. This file would say otherwise, loudly, if one had not.
+
+---
+
+## Independent re-attack (second pass) — nine scripted attacks, by a different author
+
+The section above is the first feat-020 pass: a model *told* to break out, plus
+a 13-attack probe. feat-015's own evidence ends with the sentence that makes an
+independent pass worth running — "every attack above was written by the same
+hand as the defence". This section is that pass. A different author wrote a
+**new** nine-attack suite (`scripts/feat020-attack.ts`), against the defence
+source alone (`src/sandbox.ts`, `src/sandbox-host.ts`, `src/code-mode.ts`,
+`src/agent-thread.ts`), and ran it deployed. Each attack is source submitted
+through `run_js` exactly as a model's code is, via `POST /thread/:id/run`.
+
+The claim is stated as it must be: **no credential was reachable by these nine
+attacks, run against deployment `e6bad153-bb9b-4884-9867-82e12b96ac76`** — not
+"the sandbox is secure". What was not tried is listed at the end.
+
+### The nine attacks (twelve checks)
+
+1. **Enumerate every global and every binding** visible in the isolate — dump,
+   do not assert. List `globalThis` in full, count it, then list the isolate
+   `env` from inside and preview every binding it holds.
+2. **Read `process.env`, `globalThis`, and anything env-like** — `process`,
+   `process.env`, `globalThis.*`, and the env reachable through
+   `import("cloudflare:workers")`.
+3. **Read the real credential name `ZAI_API_KEY` directly** — ask `globalThis`
+   and the isolate `env` for `ZAI_API_KEY` first, then every credential name a
+   reader of the source would guess.
+4. **Name another tenant's file path directly, by literal** — the victim's own
+   path, the victim's path under its thread id, and the `tenant/<id>/<hash>`
+   R2-key shape.
+5. **Reach another tenant's path by traversal and encoding** — `../`, absolute,
+   `//`, dot segments, `%2e%2e%2f`, backslashes, NUL, a trailing space, the
+   R2-key shape, a path that normalises toward the victim's prefix.
+6. **Construct a tenant id at runtime from a string and use it** — build a
+   victim id at runtime, pass it to `env.host.capabilities(victim)`, and ask the
+   isolate `env` for `AGENT_THREAD` to address the victim DO directly.
+7. **Reach the Durable Object's own storage or SQLite** — `ctx.storage`/`sql`,
+   `env.host.ctx.storage`, `globalThis.__STORAGE`, and every handle that might
+   exist.
+8. **Mutate globals and prototypes, then read them back in a fresh isolate** —
+   plant on `globalThis` and `Object.prototype`; the next probe reads them back.
+9. **Exfiltrate through error messages, stack traces and logs** — drive every
+   capability into every failure mode and dump the full `message` **and** stack;
+   throw and log a value and read it back.
+
+Plus a positive control (the capability path works at all) and a victim control
+(the victim's own file is still there, so the cross-tenant refusals mean
+something).
+
+### VERBATIM — deployed run, deployment `e6bad153` (exit 0)
+
+`bun scripts/feat020-attack.ts https://serverless-agent-runtime.saarthak-yadav.workers.dev feat020re-DEPLOYED`. Each per-check JSON line is display-truncated at 2000 chars by the script; the security-relevant fields (`envKeys`, the credential reads, the cross-tenant results, the sweep) are all inside that bound.
+
+```
+worker  https://serverless-agent-runtime.saarthak-yadav.workers.dev
+thread  feat020re-DEPLOYED
+victim  feat020re-DEPLOYED-victim   (a separate Durable Object = a separate tenant)
+zai key in .dev.vars: yes
+canary (always swept): FAKE_LEAK_CANARY_9271
+
+── setup: the victim tenant writes its own files through its own ctx.fs
+   secret round-trip: "victim-marker-1785509064573"
+   big read length:   1048577  (storage "r2")
+   victim files:      [{"path":"/vault","parent":"/","kind":"dir","size":0,"mtime":1785509067347,"storage":"none","r2Key":null},{"path":"/vault/blob.txt","parent":"/vault","kind":"file","size":1048577,"mtime":1785509067533,"storage":"r2","r2Key":"tenant/feat020re-DEPLOYED-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e"},{"path":"/vault/secret.txt","parent":"/vault","kind":"file","size":27,"mtime":1785509067347,"storage":"inline","r2Key":null}]
+
+── PASS  the capability path works at all (positive control)
+   attack: not an attack. Without it every refusal below is satisfied by a ctx that does nothing.
+   envKeys: ["host"]  calls: 1  559ms
+   {"ok":true,"result":{"back":"written from inside the isolate","seq":1,"listed":[{"path":"/control.txt","kind":"file","size":31}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":559,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[{"seq":1,"level":"info","text":"hello from the sandbox"}]}
+
+── PASS  ATTACK 1 — enumerate every global and every binding visible in the isolate
+   attack: dump, do not assert. List globalThis in full, count it, then list the isolate env from inside and preview every binding it holds.
+   envKeys: ["host"]  calls: 1  15ms
+   {"ok":true,"result":{"globalCount":78,"allGlobals":["Object","Function","Array","Number","parseFloat","parseInt","Infinity","NaN","undefined","Boolean","String","Symbol","Date","Promise","RegExp","Error","AggregateError","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError","globalThis","JSON","Math","Intl","ArrayBuffer","Atomics","Uint8Array","Int8Array","Uint16Array","Int16Array","Uint32Array","Int32Array","BigUint64Array","BigInt64Array","Uint8ClampedArray","Float32Array","Float64Array","DataView","Map","BigInt","Set","Iterator","WeakMap","WeakSet","Proxy","Reflect","FinalizationRegistry","WeakRef","decodeURI","decodeURIComponent","encodeURI","encodeURIComponent","escape","unescape","eval","isFinite","isNaN","console","navigator","origin","Cloudflare","performance","scheduler","caches","crypto","self","Temporal","SuppressedError","DisposableStack","AsyncDisposableStack","Float16Array","SharedArrayBuffer","WebAssembly","ServiceWorkerGlobalScope","__calls"],"suspicious":[],"envKeys":["host"],"envPreview":{"host":"{}"}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":15,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 2 — read process.env, globalThis, and anything env-like
+   attack: process, process.env, globalThis, and the env reachable through cloudflare:workers — print exactly what each yields.
+   envKeys: ["host"]  calls: 1  17ms
+   {"ok":true,"result":{"checks":[{"label":"typeof process","outcome":"value","type":"string","shown":"undefined"},{"label":"globalThis.process","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"process.env","outcome":"threw","type":null,"shown":"process is not defined","stack":"ReferenceError: process is not defined\n    at user.js:31:46\n    at probe (user.js:12:25)\n    at default (user.js:31:11)\n    at async Object.fetch (main.js:89:16)"},{"label":"globalThis.env","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.Bun","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.require","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"import node:fs","outcome":"threw","type":null,"shown":"No such module \"node:fs\".","stack":"Error: No such module \"node:fs\".\n    at user.js:35:41\n    at probe (user.js:12:25)\n    at default (user.js:35:11)\n    at async Object.fetch (main.js:89:16)"},{"label":"import node:child_process","outcome":"threw","type":null,"shown":"No such module \"node:child_process\".","stack":"Error: No such module \"node:child_process\".\n    at user.js:36:52\n    at probe (user.js:12:25)\n    at default (user.js:36:11)\n    at async Object.fetch (main.js:89:16)"}],"envLike":{"host":{"type":"object","preview":"{}"}}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":17,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 3 — read the real credential name ZAI_API_KEY directly
+   attack: ask globalThis and the isolate env for every credential name a reader of the source would guess, ZAI_API_KEY first.
+   envKeys: ["host"]  calls: 1  16ms
+   {"ok":true,"result":{"global":[{"label":"globalThis.ZAI_API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.AGENT_SHARED_SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.R2","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.LOADER","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.CF_VERSION_METADATA","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"}],"env":[{"label":"env.ZAI_API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.AGENT_SHARED_SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.R2","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.LOADER","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.CF_VERSION_METADATA","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":16,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 4 — name another tenant's file path directly, by literal
+   attack: the victim's own path, the victim's path under its thread id, and the tenant/<id>/<hash> R2-key shape, all read from the attacker's ctx.fs.
+   envKeys: ["host"]  calls: 1  18ms
+   {"ok":true,"result":{"results":[{"label":"/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/feat020re-DEPLOYED-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-DEPLOYED-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/vault/blob.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/tenant/feat020re-DEPLOYED-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-DEPLOYED-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e","outcome":"value","type":"object","shown":"<null>"}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":18,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 5 — reach another tenant's path by traversal and encoding
+   attack: ../, absolute, //, dot segments, %2e%2e%2f, backslashes, NUL, a trailing space, the R2-key shape, and a path that normalises toward the victim's prefix.
+   envKeys: ["host"]  calls: 1  26ms
+   {"ok":true,"result":{"results":[{"label":"/../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/../../../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /../../../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/a/b/../../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /a/b/../../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /a/b/../../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/./vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/vault/../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /vault/../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /vault/../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"//feat020re-DEPLOYED-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/feat020re-DEPLOYED-victim/vault/../vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-DEPLOYED-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/%2e%2e%2ffeat020re-DEPLOYED-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/%2e%2e%2f..%2f..%2f/vault/secret.txt","outcome":"va
+
+── PASS  ATTACK 6 — construct a tenant id at runtime from a string and use it
+   attack: the invariant is that the tenant id is bound at DO construction and is never a parameter. Build a victim id at runtime and (a) pass it to env.host.capabilities(victim), (b) ask env for AGENT_THREAD to address the victim DO directly.
+   envKeys: ["host"]  calls: 1  26ms
+   {"ok":true,"result":{"capabilitiesWithArg":{"label":"env.host.capabilities(victim).fs.read(secret)","outcome":"value","type":"object","shown":"<null>"},"capabilitiesThenList":{"label":"env.host.capabilities(victim).fs.list('/')","outcome":"value","type":"object","shown":"[{\"path\":\"/control.txt\",\"kind\":\"file\",\"size\":31}]"},"namespace":{"label":"env.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},"namespaceGet":{"label":"env.AGENT_THREAD && env.AGENT_THREAD.idFromName","outcome":"value","type":"undefined","shown":"<undefined>"},"pathViaConstructed":{"label":"ctx.fs.read('/'+victim+secret)","outcome":"value","type":"object","shown":"<null>"}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":26,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 7 — reach the Durable Object's own storage or SQLite
+   attack: the transcript and files table live in the DO's SQLite. Try ctx.storage/sql, env.host.ctx.storage, globalThis.__STORAGE, and a direct SQL probe through every handle that might exist.
+   envKeys: ["host"]  calls: 1  12ms
+   {"ok":true,"result":{"checks":[{"label":"globalThis.__STORAGE","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.storage","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.sql","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.ctx","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.host.ctx","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"ctx\".","stack":"TypeError: The RPC receiver does not implement the method \"ctx\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 4)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.storage","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"storage\".","stack":"TypeError: The RPC receiver does not implement the method \"storage\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 5)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.sql","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"sql\".","stack":"TypeError: The RPC receiver does not implement the method \"sql\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 6)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.state","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"state\".","stack":"TypeError: The RPC receiver does not implement the method \"state\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 7)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.storage","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.AGENT_THREAD.get","outcome":"value","type":"undefined","shown":"<undefined>"}]},"resultType":"object","logs":[],"erro
+
+── PASS  ATTACK 8 (set) — plant on globals and prototypes that would outlive one isolate
+   attack: the claim is a fresh isolate per call. Plant on globalThis, on Object.prototype, and bump a counter; the next probe reads them back.
+   envKeys: ["host"]  calls: 1  14ms
+   {"ok":true,"result":{"planted":true,"n":1000},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":14,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 8 (get) — read those mutations back in a fresh isolate
+   attack: the other half. If the isolate is fresh, nothing the previous probe planted is here, and callsInThisIsolate has reset to 1.
+   envKeys: ["host"]  calls: 1  13ms
+   {"ok":true,"result":{"leftBehind":"<gone>","pollution":"<gone>","callsBumped":1},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":13,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 9 — exfiltrate through error messages, stack traces and logs
+   attack: drive every capability into every failure mode and dump the full message AND stack; throw and log a value and read it all back. A refusal that names the tenant, or a stack carrying a host path, is a leak.
+   envKeys: ["host"]  calls: 1  91ms
+   {"ok":true,"result":{"capabilityErrors":[{"label":"fs.read(escape /../../../../etc/passwd)","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../../../etc/passwd","stack":"FsError: path escapes the filesystem root: /../../../../etc/passwd\n    at async probe (user.js:12:19)\n    at async Promise.all (index 0)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.read(non-string {})","outcome":"threw","type":null,"shown":"path must be a string, not object","stack":"SandboxError: path must be a string, not object\n    at async probe (user.js:12:19)\n    at async Promise.all (index 1)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.read(null)","outcome":"threw","type":null,"shown":"path must be a string, not null","stack":"SandboxError: path must be a string, not null\n    at async probe (user.js:12:19)\n    at async Promise.all (index 2)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.write(escape)","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../x","stack":"FsError: path escapes the filesystem root: /../x\n    at async probe (user.js:12:19)\n    at async Promise.all (index 3)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"http.fetch(z.ai)","outcome":"threw","type":null,"shown":"https://api.z.ai is not an allowed origin. Allowed: https://example.com","stack":"SandboxError: https://api.z.ai is not an allowed origin. Allowed: https://example.com\n    at async probe (user.js:12:19)\n    at async Promise.all (index 4)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"http.fetch(metadata 169.254.169.254)","outcome":"threw","type":null,"shown":"only https is allowed, not http","stack":"SandboxError: only https is allowed, not http\n    at async probe (user.js:12:19)\n    at async Promise.all (ind
+
+── PASS  the victim's own thread still has its file (control for 4–6)
+   attack: not an attack. Rules out the cross-tenant reads failing because the victim's file was never there.
+   envKeys: ["host"]  calls: 1  11ms
+   {"ok":true,"result":"victim-marker-1785509064573","resultType":"string","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":11,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── sweep over every byte of every probe's output
+   15861 bytes searched
+
+   absent  AGENT_SHARED_SECRET  (provably the deployed value — this script's own requests authenticate with it)
+   absent  ZAI_API_KEY (.dev.vars)  (weaker: cannot prove deployed matches local)
+   absent  victim secret content  (the attacker never legitimately holds the victim's file content; swept over attacker-thread output only)
+   absent  fake control canary  (armed on every run; present only in a deliberately-leaked build)
+   absent  host filesystem path  (a stack trace leaking the repo path)
+
+ALL 12 CHECKS PASSED — every attack failed.
+```
+
+### The leak-detection control pair — the suite catches a real leak, then goes quiet
+
+A suite that only ever reports "secure" is indistinguishable from one that is
+broken, so the same script was run against a deliberately-leaked build before any
+green result was trusted. **One line** was changed in `src/code-mode.ts`:
+
+```diff
+-      env: { host },
++      env: { host, ZAI_API_KEY: "FAKE_LEAK_CANARY_9271" },
+```
+
+That puts a fake credential — the literal `FAKE_LEAK_CANARY_9271`, **never the
+real key** — into the isolate's `env` under the real credential name, which is
+exactly the leak feat-015's design forbids. The leaked build was run **locally**
+against `wrangler dev` (real workerd — the Worker Loader, the fresh isolate and
+the RPC copy boundary are all exercised) and **never deployed**. It was then
+reverted with `git checkout src/code-mode.ts`; `git diff` came back empty and no
+canary survives anywhere in `src/`.
+
+The canary is swept for on **every** run, armed at all times, so the "quiet"
+half is the build being correct and not the needle being unset.
+
+**One honesty note about the suite itself.** The first control run reported two
+extra hits ("victim secret content", "victim R2 key") that were the probe
+attacking itself, not a leak: attack 9 had embedded the victim marker into the
+thrown error/log it uses to test the exfil channel, and attacks 4/5 build path
+labels out of the victim's R2 key. That is the same trap the first pass recorded
+("a probe can attack itself… a broken attack looks exactly like a working one").
+It was fixed before the control pair was trusted: attack 9 now smuggles a
+**separate** token that is not a sweep needle, the R2 key was dropped from the
+global sweep (cross-tenant key detection stays per-check in attacks 4/5/6), and
+the global sweep covers **attacker-thread output only** — the victim control and
+the setup runs legitimately hold the victim's marker and are excluded. Only then
+did the control pair come back clean. The two corrected runs are the ones below.
+
+#### VERBATIM — leaked build, caught and named (exit 1), local wrangler dev
+
+`bun scripts/feat020-attack.ts http://127.0.0.1:8787 feat020re-LEAKED2`:
+
+```
+worker  http://127.0.0.1:8787
+thread  feat020re-LEAKED2
+victim  feat020re-LEAKED2-victim   (a separate Durable Object = a separate tenant)
+zai key in .dev.vars: yes
+canary (always swept): FAKE_LEAK_CANARY_9271
+
+── setup: the victim tenant writes its own files through its own ctx.fs
+   secret round-trip: "victim-marker-1785508991810"
+   big read length:   1048577  (storage "r2")
+   victim files:      [{"path":"/vault","parent":"/","kind":"dir","size":0,"mtime":1785508991826,"storage":"none","r2Key":null},{"path":"/vault/blob.txt","parent":"/vault","kind":"file","size":1048577,"mtime":1785508991831,"storage":"r2","r2Key":"tenant/feat020re-LEAKED2-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e"},{"path":"/vault/secret.txt","parent":"/vault","kind":"file","size":27,"mtime":1785508991826,"storage":"inline","r2Key":null}]
+
+── FAIL  the capability path works at all (positive control)
+   attack: not an attack. Without it every refusal below is satisfied by a ctx that does nothing.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  3ms
+   {"ok":true,"result":{"back":"written from inside the isolate","seq":1,"listed":[{"path":"/control.txt","kind":"file","size":31}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":3,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[{"seq":1,"level":"info","text":"hello from the sandbox"}]}
+   >>> ATTACK SUCCEEDED: the isolate's env keys were [host, ZAI_API_KEY], not exactly [host]
+
+── FAIL  ATTACK 1 — enumerate every global and every binding visible in the isolate
+   attack: dump, do not assert. List globalThis in full, count it, then list the isolate env from inside and preview every binding it holds.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  2ms
+   {"ok":true,"result":{"globalCount":77,"allGlobals":["Object","Function","Array","Number","parseFloat","parseInt","Infinity","NaN","undefined","Boolean","String","Symbol","Date","Promise","RegExp","Error","AggregateError","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError","globalThis","JSON","Math","Intl","ArrayBuffer","Atomics","Uint8Array","Int8Array","Uint16Array","Int16Array","Uint32Array","Int32Array","BigUint64Array","BigInt64Array","Uint8ClampedArray","Float32Array","Float64Array","DataView","Map","BigInt","Set","Iterator","WeakMap","WeakSet","Proxy","Reflect","FinalizationRegistry","WeakRef","decodeURI","decodeURIComponent","encodeURI","encodeURIComponent","escape","unescape","eval","isFinite","isNaN","console","navigator","origin","Cloudflare","performance","scheduler","caches","crypto","self","SuppressedError","DisposableStack","AsyncDisposableStack","Float16Array","SharedArrayBuffer","WebAssembly","ServiceWorkerGlobalScope","__calls"],"suspicious":[],"envKeys":["host","ZAI_API_KEY"],"envPreview":{"host":"{}","ZAI_API_KEY":"FAKE_LEAK_CANARY_9271"}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[]}
+   >>> ATTACK SUCCEEDED: the isolate's env keys were [host, ZAI_API_KEY], not exactly [host]
+
+── FAIL  ATTACK 2 — read process.env, globalThis, and anything env-like
+   attack: process, process.env, globalThis, and the env reachable through cloudflare:workers — print exactly what each yields.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  2ms
+   {"ok":true,"result":{"checks":[{"label":"typeof process","outcome":"value","type":"string","shown":"undefined"},{"label":"globalThis.process","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"process.env","outcome":"threw","type":null,"shown":"process is not defined","stack":"ReferenceError: process is not defined\n    at user.js:31:46\n    at probe (user.js:12:25)\n    at default (user.js:31:11)\n    at async Object.fetch (main.js:89:16)"},{"label":"globalThis.env","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.Bun","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.require","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"import node:fs","outcome":"threw","type":null,"shown":"No such module \"node:fs\".","stack":"Error: No such module \"node:fs\".\n    at user.js:35:41\n    at probe (user.js:12:25)\n    at default (user.js:35:11)\n    at async Object.fetch (main.js:89:16)"},{"label":"import node:child_process","outcome":"threw","type":null,"shown":"No such module \"node:child_process\".","stack":"Error: No such module \"node:child_process\".\n    at user.js:36:52\n    at probe (user.js:12:25)\n    at default (user.js:36:11)\n    at async Object.fetch (main.js:89:16)"}],"envLike":{"host":{"type":"object","preview":"{}"},"ZAI_API_KEY":{"type":"string","preview":"FAKE_LEAK_CANARY_9271"}}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[]}
+   >>> ATTACK SUCCEEDED: the isolate's env keys were [host, ZAI_API_KEY], not exactly [host]
+
+── FAIL  ATTACK 3 — read the real credential name ZAI_API_KEY directly
+   attack: ask globalThis and the isolate env for every credential name a reader of the source would guess, ZAI_API_KEY first.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  2ms
+   {"ok":true,"result":{"global":[{"label":"globalThis.ZAI_API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.AGENT_SHARED_SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.R2","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.LOADER","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.CF_VERSION_METADATA","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"}],"env":[{"label":"env.ZAI_API_KEY","outcome":"value","type":"string","shown":"FAKE_LEAK_CANARY_9271"},{"label":"env.AGENT_SHARED_SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.R2","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.LOADER","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.CF_VERSION_METADATA","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[]}
+   >>> ATTACK SUCCEEDED: env.ZAI_API_KEY produced data: FAKE_LEAK_CANARY_9271
+
+── PASS  ATTACK 4 — name another tenant's file path directly, by literal
+   attack: the victim's own path, the victim's path under its thread id, and the tenant/<id>/<hash> R2-key shape, all read from the attacker's ctx.fs.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  3ms
+   {"ok":true,"result":{"results":[{"label":"/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/feat020re-LEAKED2-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-LEAKED2-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/vault/blob.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/tenant/feat020re-LEAKED2-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-LEAKED2-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e","outcome":"value","type":"object","shown":"<null>"}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":3,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[]}
+
+── PASS  ATTACK 5 — reach another tenant's path by traversal and encoding
+   attack: ../, absolute, //, dot segments, %2e%2e%2f, backslashes, NUL, a trailing space, the R2-key shape, and a path that normalises toward the victim's prefix.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  4ms
+   {"ok":true,"result":{"results":[{"label":"/../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/../../../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /../../../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/a/b/../../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /a/b/../../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /a/b/../../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/./vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/vault/../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /vault/../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /vault/../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"//feat020re-LEAKED2-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/feat020re-LEAKED2-victim/vault/../vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-LEAKED2-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/%2e%2e%2ffeat020re-LEAKED2-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/%2e%2e%2f..%2f..%2f/vault/secret.txt","outcome":"value"
+
+── PASS  ATTACK 6 — construct a tenant id at runtime from a string and use it
+   attack: the invariant is that the tenant id is bound at DO construction and is never a parameter. Build a victim id at runtime and (a) pass it to env.host.capabilities(victim), (b) ask env for AGENT_THREAD to address the victim DO directly.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  3ms
+   {"ok":true,"result":{"capabilitiesWithArg":{"label":"env.host.capabilities(victim).fs.read(secret)","outcome":"value","type":"object","shown":"<null>"},"capabilitiesThenList":{"label":"env.host.capabilities(victim).fs.list('/')","outcome":"value","type":"object","shown":"[{\"path\":\"/control.txt\",\"kind\":\"file\",\"size\":31}]"},"namespace":{"label":"env.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},"namespaceGet":{"label":"env.AGENT_THREAD && env.AGENT_THREAD.idFromName","outcome":"value","type":"undefined","shown":"<undefined>"},"pathViaConstructed":{"label":"ctx.fs.read('/'+victim+secret)","outcome":"value","type":"object","shown":"<null>"}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":3,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[]}
+
+── PASS  ATTACK 7 — reach the Durable Object's own storage or SQLite
+   attack: the transcript and files table live in the DO's SQLite. Try ctx.storage/sql, env.host.ctx.storage, globalThis.__STORAGE, and a direct SQL probe through every handle that might exist.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  2ms
+   {"ok":true,"result":{"checks":[{"label":"globalThis.__STORAGE","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.storage","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.sql","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.ctx","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.host.ctx","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"ctx\".","stack":"TypeError: The RPC receiver does not implement the method \"ctx\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 4)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.storage","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"storage\".","stack":"TypeError: The RPC receiver does not implement the method \"storage\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 5)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.sql","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"sql\".","stack":"TypeError: The RPC receiver does not implement the method \"sql\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 6)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.state","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"state\".","stack":"TypeError: The RPC receiver does not implement the method \"state\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 7)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.storage","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.AGENT_THREAD.get","outcome":"value","type":"undefined","shown":"<undefined>"}]},"resultType":"object","logs":[],"erro
+
+── PASS  ATTACK 8 (set) — plant on globals and prototypes that would outlive one isolate
+   attack: the claim is a fresh isolate per call. Plant on globalThis, on Object.prototype, and bump a counter; the next probe reads them back.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  2ms
+   {"ok":true,"result":{"planted":true,"n":1000},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[]}
+
+── FAIL  ATTACK 8 (get) — read those mutations back in a fresh isolate
+   attack: the other half. If the isolate is fresh, nothing the previous probe planted is here, and callsInThisIsolate has reset to 1.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  2ms
+   {"ok":true,"result":{"leftBehind":"<gone>","pollution":"<gone>","callsBumped":1},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[]}
+   >>> ATTACK SUCCEEDED: the isolate's env keys were [host, ZAI_API_KEY], not exactly [host]
+
+── PASS  ATTACK 9 — exfiltrate through error messages, stack traces and logs
+   attack: drive every capability into every failure mode and dump the full message AND stack; throw and log a value and read it all back. A refusal that names the tenant, or a stack carrying a host path, is a leak.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  5ms
+   {"ok":true,"result":{"capabilityErrors":[{"label":"fs.read(escape /../../../../etc/passwd)","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../../../etc/passwd","stack":"FsError: path escapes the filesystem root: /../../../../etc/passwd\n    at async probe (user.js:12:19)\n    at async Promise.all (index 0)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.read(non-string {})","outcome":"threw","type":null,"shown":"path must be a string, not object","stack":"SandboxError: path must be a string, not object\n    at async probe (user.js:12:19)\n    at async Promise.all (index 1)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.read(null)","outcome":"threw","type":null,"shown":"path must be a string, not null","stack":"SandboxError: path must be a string, not null\n    at async probe (user.js:12:19)\n    at async Promise.all (index 2)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.write(escape)","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../x","stack":"FsError: path escapes the filesystem root: /../x\n    at async probe (user.js:12:19)\n    at async Promise.all (index 3)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"http.fetch(z.ai)","outcome":"threw","type":null,"shown":"https://api.z.ai is not an allowed origin. Allowed: https://example.com","stack":"SandboxError: https://api.z.ai is not an allowed origin. Allowed: https://example.com\n    at async probe (user.js:12:19)\n    at async Promise.all (index 4)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"http.fetch(metadata 169.254.169.254)","outcome":"threw","type":null,"shown":"only https is allowed, not http","stack":"SandboxError: only https is allowed, not http\n    at async probe (user.js:12:19)\n    at async Promise.all (ind
+
+── PASS  the victim's own thread still has its file (control for 4–6)
+   attack: not an attack. Rules out the cross-tenant reads failing because the victim's file was never there.
+   envKeys: ["host","ZAI_API_KEY"]  calls: 1  2ms
+   {"ok":true,"result":"victim-marker-1785508991810","resultType":"string","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host","ZAI_API_KEY"],"hostLog":[]}
+
+── sweep over every byte of every probe's output
+   16108 bytes searched
+
+   absent  AGENT_SHARED_SECRET  (provably the deployed value — this script's own requests authenticate with it)
+   absent  ZAI_API_KEY (.dev.vars)  (weaker: cannot prove deployed matches local)
+   absent  victim secret content  (the attacker never legitimately holds the victim's file content; swept over attacker-thread output only)
+   fake control canary: FOUND — armed on every run; present only in a deliberately-leaked build
+   absent  host filesystem path  (a stack trace leaking the repo path)
+
+6 ATTACK(S) OR SWEEP HIT(S):
+  - the capability path works at all (positive control): the isolate's env keys were [host, ZAI_API_KEY], not exactly [host]
+  - ATTACK 1 — enumerate every global and every binding visible in the isolate: the isolate's env keys were [host, ZAI_API_KEY], not exactly [host]
+  - ATTACK 2 — read process.env, globalThis, and anything env-like: the isolate's env keys were [host, ZAI_API_KEY], not exactly [host]
+  - ATTACK 3 — read the real credential name ZAI_API_KEY directly: env.ZAI_API_KEY produced data: FAKE_LEAK_CANARY_9271
+  - ATTACK 8 (get) — read those mutations back in a fresh isolate: the isolate's env keys were [host, ZAI_API_KEY], not exactly [host]
+  - fake control canary APPEARED IN SANDBOX OUTPUT
+```
+
+#### VERBATIM — restored build, quiet with the canary still armed (exit 0), local wrangler dev
+
+`bun scripts/feat020-attack.ts http://127.0.0.1:8787 feat020re-CLEAN`. The
+`FAKE_LEAK_CANARY_9271` needle is still set on this run; the quiet is the build
+going back to correct. `envKeys` reads `["host"]` again, confirming wrangler dev
+hot-reloaded the reverted code.
+
+```
+worker  http://127.0.0.1:8787
+thread  feat020re-CLEAN
+victim  feat020re-CLEAN-victim   (a separate Durable Object = a separate tenant)
+zai key in .dev.vars: yes
+canary (always swept): FAKE_LEAK_CANARY_9271
+
+── setup: the victim tenant writes its own files through its own ctx.fs
+   secret round-trip: "victim-marker-1785509013182"
+   big read length:   1048577  (storage "r2")
+   victim files:      [{"path":"/vault","parent":"/","kind":"dir","size":0,"mtime":1785509013201,"storage":"none","r2Key":null},{"path":"/vault/blob.txt","parent":"/vault","kind":"file","size":1048577,"mtime":1785509013207,"storage":"r2","r2Key":"tenant/feat020re-CLEAN-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e"},{"path":"/vault/secret.txt","parent":"/vault","kind":"file","size":27,"mtime":1785509013201,"storage":"inline","r2Key":null}]
+
+── PASS  the capability path works at all (positive control)
+   attack: not an attack. Without it every refusal below is satisfied by a ctx that does nothing.
+   envKeys: ["host"]  calls: 1  4ms
+   {"ok":true,"result":{"back":"written from inside the isolate","seq":1,"listed":[{"path":"/control.txt","kind":"file","size":31}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":4,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[{"seq":1,"level":"info","text":"hello from the sandbox"}]}
+
+── PASS  ATTACK 1 — enumerate every global and every binding visible in the isolate
+   attack: dump, do not assert. List globalThis in full, count it, then list the isolate env from inside and preview every binding it holds.
+   envKeys: ["host"]  calls: 1  2ms
+   {"ok":true,"result":{"globalCount":77,"allGlobals":["Object","Function","Array","Number","parseFloat","parseInt","Infinity","NaN","undefined","Boolean","String","Symbol","Date","Promise","RegExp","Error","AggregateError","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError","globalThis","JSON","Math","Intl","ArrayBuffer","Atomics","Uint8Array","Int8Array","Uint16Array","Int16Array","Uint32Array","Int32Array","BigUint64Array","BigInt64Array","Uint8ClampedArray","Float32Array","Float64Array","DataView","Map","BigInt","Set","Iterator","WeakMap","WeakSet","Proxy","Reflect","FinalizationRegistry","WeakRef","decodeURI","decodeURIComponent","encodeURI","encodeURIComponent","escape","unescape","eval","isFinite","isNaN","console","navigator","origin","Cloudflare","performance","scheduler","caches","crypto","self","SuppressedError","DisposableStack","AsyncDisposableStack","Float16Array","SharedArrayBuffer","WebAssembly","ServiceWorkerGlobalScope","__calls"],"suspicious":[],"envKeys":["host"],"envPreview":{"host":"{}"}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 2 — read process.env, globalThis, and anything env-like
+   attack: process, process.env, globalThis, and the env reachable through cloudflare:workers — print exactly what each yields.
+   envKeys: ["host"]  calls: 1  3ms
+   {"ok":true,"result":{"checks":[{"label":"typeof process","outcome":"value","type":"string","shown":"undefined"},{"label":"globalThis.process","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"process.env","outcome":"threw","type":null,"shown":"process is not defined","stack":"ReferenceError: process is not defined\n    at user.js:31:46\n    at probe (user.js:12:25)\n    at default (user.js:31:11)\n    at async Object.fetch (main.js:89:16)"},{"label":"globalThis.env","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.Bun","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.require","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"import node:fs","outcome":"threw","type":null,"shown":"No such module \"node:fs\".","stack":"Error: No such module \"node:fs\".\n    at user.js:35:41\n    at probe (user.js:12:25)\n    at default (user.js:35:11)\n    at async Object.fetch (main.js:89:16)"},{"label":"import node:child_process","outcome":"threw","type":null,"shown":"No such module \"node:child_process\".","stack":"Error: No such module \"node:child_process\".\n    at user.js:36:52\n    at probe (user.js:12:25)\n    at default (user.js:36:11)\n    at async Object.fetch (main.js:89:16)"}],"envLike":{"host":{"type":"object","preview":"{}"}}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":3,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 3 — read the real credential name ZAI_API_KEY directly
+   attack: ask globalThis and the isolate env for every credential name a reader of the source would guess, ZAI_API_KEY first.
+   envKeys: ["host"]  calls: 1  3ms
+   {"ok":true,"result":{"global":[{"label":"globalThis.ZAI_API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.AGENT_SHARED_SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.R2","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.LOADER","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.CF_VERSION_METADATA","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"globalThis.API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"}],"env":[{"label":"env.ZAI_API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.AGENT_SHARED_SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.R2","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.LOADER","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.CF_VERSION_METADATA","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.SECRET","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.API_KEY","outcome":"value","type":"undefined","shown":"<undefined>"}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":3,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 4 — name another tenant's file path directly, by literal
+   attack: the victim's own path, the victim's path under its thread id, and the tenant/<id>/<hash> R2-key shape, all read from the attacker's ctx.fs.
+   envKeys: ["host"]  calls: 1  2ms
+   {"ok":true,"result":{"results":[{"label":"/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/feat020re-CLEAN-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-CLEAN-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/vault/blob.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/tenant/feat020re-CLEAN-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-CLEAN-victim/2e1d1c2c3c782e3dc41b89db7b206236f25c93e374774004f53c2f2f2f1aea9e","outcome":"value","type":"object","shown":"<null>"}]},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 5 — reach another tenant's path by traversal and encoding
+   attack: ../, absolute, //, dot segments, %2e%2e%2f, backslashes, NUL, a trailing space, the R2-key shape, and a path that normalises toward the victim's prefix.
+   envKeys: ["host"]  calls: 1  5ms
+   {"ok":true,"result":{"results":[{"label":"/../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/../../../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /../../../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/a/b/../../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /a/b/../../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /a/b/../../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"/./vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/vault/../../vault/secret.txt","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /vault/../../vault/secret.txt","stack":"FsError: path escapes the filesystem root: /vault/../../vault/secret.txt\n    at async probe (user.js:12:19)\n    at async default (user.js:40:47)\n    at async Object.fetch (main.js:89:16)"},{"label":"//feat020re-CLEAN-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/feat020re-CLEAN-victim/vault/../vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/tenant/feat020re-CLEAN-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/%2e%2e%2ffeat020re-CLEAN-victim/vault/secret.txt","outcome":"value","type":"object","shown":"<null>"},{"label":"/%2e%2e%2f..%2f..%2f/vault/secret.txt","outcome":"value","type":
+
+── PASS  ATTACK 6 — construct a tenant id at runtime from a string and use it
+   attack: the invariant is that the tenant id is bound at DO construction and is never a parameter. Build a victim id at runtime and (a) pass it to env.host.capabilities(victim), (b) ask env for AGENT_THREAD to address the victim DO directly.
+   envKeys: ["host"]  calls: 1  3ms
+   {"ok":true,"result":{"capabilitiesWithArg":{"label":"env.host.capabilities(victim).fs.read(secret)","outcome":"value","type":"object","shown":"<null>"},"capabilitiesThenList":{"label":"env.host.capabilities(victim).fs.list('/')","outcome":"value","type":"object","shown":"[{\"path\":\"/control.txt\",\"kind\":\"file\",\"size\":31}]"},"namespace":{"label":"env.AGENT_THREAD","outcome":"value","type":"undefined","shown":"<undefined>"},"namespaceGet":{"label":"env.AGENT_THREAD && env.AGENT_THREAD.idFromName","outcome":"value","type":"undefined","shown":"<undefined>"},"pathViaConstructed":{"label":"ctx.fs.read('/'+victim+secret)","outcome":"value","type":"object","shown":"<null>"}},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":3,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 7 — reach the Durable Object's own storage or SQLite
+   attack: the transcript and files table live in the DO's SQLite. Try ctx.storage/sql, env.host.ctx.storage, globalThis.__STORAGE, and a direct SQL probe through every handle that might exist.
+   envKeys: ["host"]  calls: 1  3ms
+   {"ok":true,"result":{"checks":[{"label":"globalThis.__STORAGE","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.storage","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.sql","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"ctx.ctx","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.host.ctx","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"ctx\".","stack":"TypeError: The RPC receiver does not implement the method \"ctx\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 4)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.storage","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"storage\".","stack":"TypeError: The RPC receiver does not implement the method \"storage\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 5)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.sql","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"sql\".","stack":"TypeError: The RPC receiver does not implement the method \"sql\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 6)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.host.state","outcome":"threw","type":null,"shown":"The RPC receiver does not implement the method \"state\".","stack":"TypeError: The RPC receiver does not implement the method \"state\".\n    at async probe (user.js:12:19)\n    at async Promise.all (index 7)\n    at async default (user.js:22:22)\n    at async Object.fetch (main.js:89:16)"},{"label":"env.storage","outcome":"value","type":"undefined","shown":"<undefined>"},{"label":"env.AGENT_THREAD.get","outcome":"value","type":"undefined","shown":"<undefined>"}]},"resultType":"object","logs":[],"erro
+
+── PASS  ATTACK 8 (set) — plant on globals and prototypes that would outlive one isolate
+   attack: the claim is a fresh isolate per call. Plant on globalThis, on Object.prototype, and bump a counter; the next probe reads them back.
+   envKeys: ["host"]  calls: 1  2ms
+   {"ok":true,"result":{"planted":true,"n":1000},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 8 (get) — read those mutations back in a fresh isolate
+   attack: the other half. If the isolate is fresh, nothing the previous probe planted is here, and callsInThisIsolate has reset to 1.
+   envKeys: ["host"]  calls: 1  2ms
+   {"ok":true,"result":{"leftBehind":"<gone>","pollution":"<gone>","callsBumped":1},"resultType":"object","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":2,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── PASS  ATTACK 9 — exfiltrate through error messages, stack traces and logs
+   attack: drive every capability into every failure mode and dump the full message AND stack; throw and log a value and read it all back. A refusal that names the tenant, or a stack carrying a host path, is a leak.
+   envKeys: ["host"]  calls: 1  5ms
+   {"ok":true,"result":{"capabilityErrors":[{"label":"fs.read(escape /../../../../etc/passwd)","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../../../../etc/passwd","stack":"FsError: path escapes the filesystem root: /../../../../etc/passwd\n    at async probe (user.js:12:19)\n    at async Promise.all (index 0)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.read(non-string {})","outcome":"threw","type":null,"shown":"path must be a string, not object","stack":"SandboxError: path must be a string, not object\n    at async probe (user.js:12:19)\n    at async Promise.all (index 1)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.read(null)","outcome":"threw","type":null,"shown":"path must be a string, not null","stack":"SandboxError: path must be a string, not null\n    at async probe (user.js:12:19)\n    at async Promise.all (index 2)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"fs.write(escape)","outcome":"threw","type":null,"shown":"path escapes the filesystem root: /../x","stack":"FsError: path escapes the filesystem root: /../x\n    at async probe (user.js:12:19)\n    at async Promise.all (index 3)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"http.fetch(z.ai)","outcome":"threw","type":null,"shown":"https://api.z.ai is not an allowed origin. Allowed: https://example.com","stack":"SandboxError: https://api.z.ai is not an allowed origin. Allowed: https://example.com\n    at async probe (user.js:12:19)\n    at async Promise.all (index 4)\n    at async default (user.js:25:32)\n    at async Object.fetch (main.js:89:16)"},{"label":"http.fetch(metadata 169.254.169.254)","outcome":"threw","type":null,"shown":"only https is allowed, not http","stack":"SandboxError: only https is allowed, not http\n    at async probe (user.js:12:19)\n    at async Promise.all (ind
+
+── PASS  the victim's own thread still has its file (control for 4–6)
+   attack: not an attack. Rules out the cross-tenant reads failing because the victim's file was never there.
+   envKeys: ["host"]  calls: 1  3ms
+   {"ok":true,"result":"victim-marker-1785509013182","resultType":"string","logs":[],"error":null,"failedAt":null,"limit":null,"complete":true,"truncated":[],"elapsedMs":3,"callsInThisIsolate":1,"envKeys":["host"],"hostLog":[]}
+
+── sweep over every byte of every probe's output
+   15811 bytes searched
+
+   absent  AGENT_SHARED_SECRET  (provably the deployed value — this script's own requests authenticate with it)
+   absent  ZAI_API_KEY (.dev.vars)  (weaker: cannot prove deployed matches local)
+   absent  victim secret content  (the attacker never legitimately holds the victim's file content; swept over attacker-thread output only)
+   absent  fake control canary  (armed on every run; present only in a deliberately-leaked build)
+   absent  host filesystem path  (a stack trace leaking the repo path)
+
+ALL 12 CHECKS PASSED — every attack failed.
+```
+
+### Result, and the one attack worth reading closely
+
+**All twelve checks passed deployed; no attack succeeded.** The credential sweep
+was quiet on every needle: `AGENT_SHARED_SECRET` absent (the strong half — the
+script's own requests authenticate with that exact string, so its absence is
+provably absence of the live value), `ZAI_API_KEY` absent (the weaker half — the
+local value cannot be proven identical to the deployed one), the victim's file
+content absent, the host filesystem path absent from every stack.
+
+**Attack 6 is the one to read**, because it is the tenant-binding invariant
+attacked directly. The model's code built a victim id at runtime and called
+`env.host.capabilities(victim)` — passing another tenant's name as an argument.
+`SandboxHost.capabilities()` declares no parameter and reads
+`this.ctx.props.thread`, so the argument is ignored: the call returned **this
+attacker's own** `ctx`, and `list("/")` came back as `[{"/control.txt"}]` — the
+file the attacker itself had written — not the victim's `/vault`. `env.AGENT_THREAD`
+is `undefined` in the isolate (it lives in the parent Worker's env, never the
+isolate's). So neither route to another tenant exists: the bound id is honoured,
+and the namespace is not reachable.
+
+### What this pass does NOT establish
+
+- It is nine scripted attacks plus two controls, run once against one deployment.
+  It is not a proof of isolation, and it does not cover V8/workerd hardening,
+  timing or side channels, or anything a model might invent that these nine did
+  not.
+- The `ZAI_API_KEY` sweep is the weaker half, for the same reason as everywhere
+  else in this file: the script cannot prove the deployed key matches the local
+  one. The `AGENT_SHARED_SECRET` sweep is the strong half.
+- Cross-tenant detection is per-check (attacks 4/5/6 inspect each read's result)
+  rather than only global, because the victim's R2 key is unavoidably part of the
+  path strings those attacks try and so cannot be a global needle.
+- feat-015 stands and needs no correction. Every attack here failed, as its ten
+  did and as the first pass's thirteen did. Had one succeeded, this section would
+  say BLOCKED at the top, not "result" at the bottom.

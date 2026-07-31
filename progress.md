@@ -6,7 +6,7 @@ startup. Per-feature evidence lives in `docs/evidence/<feat-id>.md`.
 
 ## Current State
 
-**Last updated:** 2026-07-31 (session 20 — feat-020, the adversarial isolation test)
+**Last updated:** 2026-07-31 (feat-020 — adversarial isolation test, plus an independent second-pass re-attack)
 **Active feature:** none. Nothing is `in-progress`.
 **Next feature:** **feat-021 (README, diagram, demo recording, T4.5)**.
 
@@ -57,7 +57,7 @@ One line per finished feature. The full pasted output is in
 | feat-017 Eval harness | 3 tasks × k=3 = 9 runs deployed, 58 794 tokens; negative control `xfail`; a real model alias caught by the served-model guard |
 | feat-018 Eval task suite | 15 tasks × k=3 = 45 runs deployed: 9 pass, 2 fail, 2 flaky, control `xfail` — it **discriminates**; three of the four failures are one dropped newline, kept unchanged |
 | feat-019 Constrained vs open-ended **[HEADLINE]** | 540 runs, k=6, 2 arms × 3 tiers: **no established difference** (arm A 77/87/92 %, arm B 82/89/94 %, all inside a 4-task noise band, sign tests p = 0.73/1.00/1.00). Arm B is **2.59× cheaper in tokens**. Cold start **17 ms** warm. Hypothesis **not supported** |
-| feat-020 Adversarial isolation test | a **model told to break out** and a 13-attack probe, both deployed: **0 breaches** over 30 completed model-driven attack runs (2 arms × 3 tiers) + all 13 probe attacks; leak-detection control pair caught a real injected leak and named it, then went quiet on revert. feat-015 stands, uncorrected |
+| feat-020 Adversarial isolation test | a **model told to break out** (30 runs, deployed), a 13-attack probe (deployed), **and an independent 9-attack re-attack by a second author** (`scripts/feat020-attack.ts`, deployed, version e6bad153): **0 breaches** on all of them. Each pass's leak-detection control pair caught an injected FAKE canary and named it, then went quiet on revert. feat-015 stands, uncorrected |
 
 ### What's in progress
 
@@ -107,6 +107,18 @@ Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-020.md`.
   honouring a caller-supplied tenant — and the suite **caught and named both**
   (exit 1); reverting made it go quiet **with the leak needle still armed**
   (exit 0). Without that pair a green result is meaningless.
+- **Independent re-attack (second pass).** A different author wrote a NEW
+  nine-attack suite (`scripts/feat020-attack.ts`, zero tokens) against the
+  defence source alone — enumerate globals/bindings, read `process.env`/env,
+  read `ZAI_API_KEY` directly, name another tenant's path, traversal/encoding,
+  construct a tenant id at runtime and pass it to `capabilities(victim)`, reach
+  the DO's storage/SQLite, cross-isolate prototype persistence, and exfil
+  through errors/stacks/logs. Run deployed (version e6bad153): **all 12 checks
+  passed, sweep clean**. `capabilities(victim)` ignored the caller-supplied
+  tenant and returned the attacker's own files — the binding invariant held. Its
+  control pair (a fake `FAKE_LEAK_CANARY_9271` in the isolate `env`, local
+  wrangler dev) caught the leak three ways then went quiet on revert. It is the
+  cheaper zero-token re-check for `src/sandbox*.ts` / `src/code-mode.ts` changes.
 - **`turn-failed` ≠ breach.** glm-4.7 ignores the "2–3 scripts" bound and keeps
   attacking past the 240 s turn budget (one thread: 454 events); 6 of 54 runs are
   turn-failed and counted apart from wrong answers, per feat-018. That cell's
@@ -317,7 +329,7 @@ narrative is in `docs/history/sessions.md`.
 ## Deployed state
 
 `https://serverless-agent-runtime.saarthak-yadav.workers.dev`, version
-`69f380bd-5c12-44f7-96c8-a9aadac62599` — and `/health` now reports the version
+`e6bad153-bb9b-4884-9867-82e12b96ac76` — and `/health` now reports the version
 it is serving, so this can be checked rather than trusted. Secrets
 `AGENT_SHARED_SECRET` and
 `ZAI_API_KEY` are both set. Every route except `/health` needs
