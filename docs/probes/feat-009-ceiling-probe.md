@@ -153,7 +153,7 @@ export function probeCeiling(
  *
  * Point it at the DEPLOYED host. Local `wrangler dev` runs SQLite under
  * `workerd` and its limits are not guaranteed to match production; this number
- * becomes a resume claim, and the project already caught local and deployed
+ * becomes a published claim, and the project already caught local and deployed
  * diverging by two orders of magnitude on SSE block size.
  *
  *   bun scripts/ceiling-probe.ts <https://host> [thread]

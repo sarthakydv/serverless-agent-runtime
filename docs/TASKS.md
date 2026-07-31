@@ -35,7 +35,7 @@ loaded code and arrives in the HTTP response under `wrangler dev`.
 **stop and report before proceeding.** The whole M3 design depends on it. Record
 the exact error in `docs/DECISIONS.md`. Do not silently substitute
 `eval()`/`new Function()` and carry on as if the claim still holds; that is a
-different architecture and would make the resume bullet false.
+different architecture and would make the project's central claim false.
 
 ### T0.4 — R2 reachability
 Create a bucket, bind it, write and read one object, locally and deployed.
@@ -88,7 +88,7 @@ and error.
 
 **Check:** a number and an error message in `docs/DECISIONS.md`. The spillover
 threshold is then set below it with stated margin. **This measurement is a
-resume claim — do not skip it and do not assume 1.5 MB because camelAI used it.**
+published claim — do not skip it and do not assume 1.5 MB because camelAI used it.**
 
 ### T2.2 — File table + read/write/edit/ls
 Implement `src/fs/` against the schema in ARCHITECTURE.md. Size-based routing
@@ -188,9 +188,3 @@ section. Short screen recording of the tab-close/resume demo.
 
 **Check:** a stranger can understand what this is in 60 seconds.
 
-### T4.6 — Rewrite the resume bullets
-Open `sarthak_resume.tex`, replace the Projects entry with numbers that came
-out of M2 and M4, and delete the `% PENDING` comment.
-
-**Check:** every number in the bullet traces to a measurement in
-`docs/DECISIONS.md`.

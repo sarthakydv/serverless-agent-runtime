@@ -42,7 +42,7 @@ between here and feat-017.
 - [x] Project scope defined and bounded (`docs/PLAN.md`)
 - [x] Target architecture written (`docs/ARCHITECTURE.md`)
 - [x] Task list with acceptance checks (`docs/TASKS.md`)
-- [x] Resume claims mapped to code and owed measurements (`docs/RESUME-CLAIMS.md`)
+- [x] Claims mapped to code and owed measurements
 - [x] Agent harness scaffolded (AGENTS.md, feature_list.json, init.sh, this file)
 - [x] **feat-001** — Worker + SQLite-backed DO. Counter survives a `wrangler dev`
       restart; separate thread ids get separate DO instances. Tenant id captured
@@ -927,7 +927,7 @@ pastes the route's output. `echo` is feat-005's diagnostic and stays because
 `/history` still reports `echoCalls`; removing earlier evidence to round a count
 to eight is the exact failure this repo is written against. feat-014's `run_js`
 makes it 9, and "**8 file-and-execution tools**" (echo excluded) is the shape
-the resume bullet's phrasing was reaching for — not claimed until it exists.
+the project's phrasing was reaching for — not claimed until it exists.
 
 ### The two things not to unpick
 
@@ -1452,7 +1452,7 @@ under local `workerd`. feat-002 established both against local emulation, where
 they could have been artifacts. "No credentials in the sandbox" and "a fresh
 isolate per call" now rest on production behaviour.
 
-**Not a resume number:** the 6–8 ms warm / 44–54 ms cold isolate round-trips.
+**Not a claimable figure:** the 6–8 ms warm / 44–54 ms cold isolate round-trips.
 n is tiny, the client is a laptop on unmeasured network, and DO wake-up is not
 separated from isolate creation. T4.3 (feat-019) owns isolate cold start.
 
@@ -1792,7 +1792,7 @@ returns 404 (verified 20/20, with the secret). **There is no open endpoint.**
   account need a card?" question it was meant to answer is already settled: a
   card is on file for Workers Paid.
 - **feat-009 (SQLite ceiling) is now possible.** It was deliberately not taken
-  locally because it is tagged `[MEASUREMENT]` and becomes a resume claim, and
+  locally because it is tagged `[MEASUREMENT]` and becomes a published claim, and
   local SQLite limits are not guaranteed to match production. It can now be taken
   against a deployed DO, which is where it should have been taken.
 - **M3 (code mode) is unblocked** but its *dependencies* are not — feat-014 needs

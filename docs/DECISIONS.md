@@ -144,7 +144,7 @@ beyond "it ran":
 **Ran:** the same three `/thread/demo/spike` calls; `elapsedMs` is measured
 inside the DO from `LOADER.get()` to the parsed response.
 **Got:** 2 ms, 1 ms, 1 ms.
-**Concluded:** **Not a resume number.** This is local `workerd` on an M-series
+**Concluded:** **Not a claimable figure.** This is local `workerd` on an M-series
 Mac with n=3 and millisecond resolution — it establishes only that isolate
 creation is not on a "hundreds of milliseconds" order. The real cold-start
 figure is owed by T4.3, measured against deployed Workers with a proper sample
@@ -257,7 +257,7 @@ turn 1, other thread  -> echoCallsInThisThread: 1   (separate DO, isolated)
 | first text delta | 4477 |
 | turn complete | 4479 |
 
-Single sample, laptop, local dev, unmeasured network. **Not a resume number** —
+Single sample, laptop, local dev, unmeasured network. **Not a claimable figure** —
 feat-019 owns end-to-end latency and has to re-take it.
 
 ## 2026-07-30 — ⚠️ Token streaming is block-granular, and the cause is upstream of us (feat-005)
@@ -584,7 +584,7 @@ isolate's parsed response, measured inside the DO:
 
 The deploying session saw 13 / 8 / 7 ms warm and 66 ms on a cold thread; this
 session's re-run saw 6–8 ms warm and 44 / 54 ms cold. Same order of magnitude,
-different samples. **Not a resume number** — n is tiny, the client is a laptop
+different samples. **Not a claimable figure** — n is tiny, the client is a laptop
 on unmeasured network, and cold/warm are not yet separated from DO wake-up.
 T4.3 (feat-019) owns isolate cold start and has to measure it properly.
 
@@ -1156,7 +1156,7 @@ exactly as predicted:
 **Concluded:** tokens arrive individually from the deployed Worker, over seconds,
 and every one is a durable row before it is sent. Nothing is chunked on a timer
 and nothing is buffered to the end. n = 2 deployed turns, one client location,
-`glm-4.7`. **Not** a resume number — feat-019 owns end-to-end latency.
+`glm-4.7`. **Not** a claimable figure — feat-019 owns end-to-end latency.
 
 ### ✅ ACCEPTANCE — tokens render incrementally in a bare HTML client
 
@@ -2981,8 +2981,8 @@ Whole suite after the feature: `bun run typecheck` clean, `bun test` **176 pass 
 ## 2026-07-31 — File tool surface: eight tools, seven of them files, and the count read out of the running Worker (feat-013, T2.5)
 
 **Why this entry exists.** T2.5 asks for two things: expose the file tools to the
-model, and *"count them honestly and record the count"*. The count is a resume
-number (`docs/RESUME-CLAIMS.md`, bullet 2 — "eight ... tools"), and a number
+model, and *"count them honestly and record the count"*. The count is a published
+claim ("eight ... tools"), and a number
 maintained by hand in a document is exactly the kind that drifts away from the
 code. So the count below is not written down: it is **read out of the deployed
 Durable Object**, through a route that describes the array it would hand the
@@ -3022,7 +3022,7 @@ a small lie whichever one it was:
   order to round a number, which is the precise failure this project is written
   against.
 - **9** is what it becomes when feat-014 adds `run_js`; **8 file-and-execution
-  tools** with `echo` excluded is the shape the resume bullet's phrasing was
+  tools** with `echo` excluded is the shape the project's phrasing was
   reaching for. Nothing is claimed for it until feat-014 exists.
 
 The route is not a summary written alongside the code — `describeTools()` takes
@@ -3427,7 +3427,7 @@ Four things these establish that were previously only designed:
   it is the honest default until one does.
 
 **Timing, and what it is not.** First call on a cold thread 678 ms and 63 ms in
-the two probe runs; warm calls 4–9 ms across all 21. **Not a resume number.**
+the two probe runs; warm calls 4–9 ms across all 21. **Not a claimable figure.**
 n is small, one client location, and cold DO wake is not separated from isolate
 creation. feat-019 owns isolate cold start and has to measure it properly.
 

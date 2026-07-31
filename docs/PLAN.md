@@ -66,6 +66,5 @@ thing worth talking about in an interview.
 
 ## Related work
 
-Second CV project (`Browser AI Agent`, WebVoyager) is planned separately, in its
-own session and its own repo. Its resume bullet currently carries bracketed
-placeholders that must be filled with measured numbers too.
+A second project (`Browser AI Agent`, WebVoyager) is planned separately, in its
+own session and its own repo.

@@ -28,7 +28,7 @@ ACCEPTANCE — re-run against the deployed URL in a later session rather than ta
   $ ... /thread/feat003-verify/spike    (fresh thread, cold DO)  -> elapsedMs 44, then 8 on the next call
   $ ... /thread/feat003-verify2/spike   (second fresh thread)    -> elapsedMs 54
 
-The deploying session independently saw 13/8/7 ms warm and 66 ms cold. Same order, different samples. NOT a resume number — feat-019 owns isolate cold start.
+The deploying session independently saw 13/8/7 ms warm and 66 ms cold. Same order, different samples. NOT a claimable figure — feat-019 owns isolate cold start.
 
 WHAT THIS ADDS OVER feat-002: "hello from an isolate" is a literal that exists only inside SPIKE_MODULE in src/isolate.ts. callsInThisIsolate reads 1 on all five deployed calls, so LOADER.get(null, ...) returns a fresh isolate per call on real infrastructure, not just under local workerd. envKeys is [] DEPLOYED — the empty-isolate-env property that the "no credentials in the sandbox" claim rests on is now confirmed on production Cloudflare, where feat-002 could only confirm it against local emulation.
 

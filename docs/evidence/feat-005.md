@@ -28,6 +28,6 @@ Model selection works: {"model":"glm-4.5-air"} -> {"type":"start","model":"glm-4
 
 Arrival offsets within one response (python urllib, per line):
   22 ms start | 2384 ms tool_call | 2384 ms tool_result | 4477 ms first text delta | 4479 ms done
-Single local sample — NOT a resume number, feat-019 owns end-to-end latency.
+Single local sample — NOT a claimable figure, feat-019 owns end-to-end latency.
 
 CAVEAT, recorded in full in docs/DECISIONS.md and NOT worked around: text deltas within one model turn all arrive in the same millisecond. Four measurements locate the cause below us — z.ai streams smoothly to the host with and without gzip; the DO->client transport delivers a 300 ms tick stream at 300 ms; workerd's subrequest fetch delivers that same stream chunk-for-chunk; but the provider's SSE body reaches the Worker in ~16 KB blocks (15506 / 15946 / 16074 bytes, ~7 s apart). A short answer fits in one block, so it lands as one burst. Whether this reproduces on a DEPLOYED Worker is untested — feat-003's gate blocks it. It is a live risk for feat-007 and feat-008.

@@ -90,7 +90,7 @@
     {
       "id": "feat-009",
       "name": "Measure DO SQLite row ceiling [MEASUREMENT]",
-      "description": "MEASUREMENT \u2014 this becomes a resume claim. Write BLOBs of increasing size (256KB, 512KB, 1MB, 1.5MB, 2MB, 4MB...) until failure. Record the exact failing size and error text in docs/DECISIONS.md, then set the spillover threshold below it with stated margin. Do not assume 1.5MB because the reference project used it.",
+      "description": "MEASUREMENT \u2014 this becomes a published claim. Write BLOBs of increasing size (256KB, 512KB, 1MB, 1.5MB, 2MB, 4MB...) until failure. Record the exact failing size and error text in docs/DECISIONS.md, then set the spillover threshold below it with stated margin. Do not assume 1.5MB because the reference project used it.",
       "dependencies": [
         "feat-001"
       ],
@@ -235,17 +235,6 @@
       ],
       "status": "not-started",
       "verification": "A reader who has never seen the project understands what it is in 60 seconds from README.md: architecture diagram, results table, measured numbers, honest limitations, and the tab-close/resume screen recording.",
-      "evidence": ""
-    },
-    {
-      "id": "feat-022",
-      "name": "Rewrite resume bullets from measurements",
-      "description": "Replace the Projects entry in sarthak_resume.tex with numbers produced by feat-009, feat-013, and feat-019, and delete the % PENDING comment. Done when: every number in the bullet traces to an entry in docs/DECISIONS.md.",
-      "dependencies": [
-        "feat-021"
-      ],
-      "status": "not-started",
-      "verification": "Every number in the rewritten Projects bullet traces to an entry in docs/DECISIONS.md, and the % PENDING comment is gone.",
       "evidence": ""
     }
   ]

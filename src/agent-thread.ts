@@ -76,7 +76,7 @@ interface Attachment {
  *
  * It describes the filesystem and tells the model to use the tools rather than
  * answer from memory. It does **not** carry any security instruction, and
- * nothing in it is load-bearing for isolation — `docs/RESUME-CLAIMS.md` bullet 3
+ * nothing in it is load-bearing for isolation — the project's isolation claim
  * turns on that being true, and it stays true by there being nothing here to
  * remove. The per-tool contracts (which glob syntax, which regex constructs,
  * what a cap does) live in the tool descriptions, where the model reads them

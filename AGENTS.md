@@ -28,9 +28,9 @@ A VM-free coding agent: the agent loop, its conversation state, and its
 filesystem all live inside a single Cloudflare Durable Object. Execution is
 model-written TypeScript in throwaway V8 isolates instead of bash.
 
-It is a portfolio project backing specific resume claims. Read
-`docs/RESUME-CLAIMS.md` — it explains why particular details matter more here
-than they would in an ordinary side project.
+It is a portfolio project, which is why particular details — measured numbers,
+stated limits, an evidence trail from every claim back to something that ran —
+matter more here than they would in an ordinary side project.
 
 ## Invariants
 
@@ -40,7 +40,7 @@ must come from something you actually ran. If you have not measured it, write
 
 **Record every measurement in `docs/DECISIONS.md`** as you take it: what you
 ran, what came back, what you concluded. That file is the only source for
-resume numbers.
+published numbers.
 
 **Do not silently substitute an approach.** If a binding is unavailable or an
 API doesn't behave as documented, set the feature to `blocked`, record the

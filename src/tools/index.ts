@@ -10,9 +10,8 @@ import { createRunJsTool } from "./run-js";
  *
  * T2.5 says: *"Expose the file tools to the model with schemas and descriptions.
  * Count them honestly and record the count."* The counting is the part worth
- * being careful about, because a tool count is a resume number
- * (`docs/RESUME-CLAIMS.md`, bullet 2) and a number in a document drifts away
- * from the code that produced it.
+ * being careful about, because a tool count is a published claim and a number
+ * in a document drifts away from the code that produced it.
  *
  * So nothing here states a count. {@link describeTools} reports the tools that
  * were actually constructed and handed to the agent, `/thread/:id/tools` serves
