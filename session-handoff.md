@@ -48,7 +48,8 @@ surface perform the same, and the second is 2.59× cheaper in tokens.
 | feat-017 Eval harness | **done** | `docs/evidence/feat-017.md` |
 | feat-018 Eval task suite | **done** | `docs/evidence/feat-018.md` |
 | feat-019 Constrained vs open-ended **[HEADLINE]** | **done** | `docs/evidence/feat-019.md` |
-| **feat-019 The comparison (T4.3)** ⭐ | **next** | — |
+| feat-020 Adversarial isolation test | **done** | `docs/evidence/feat-020.md` |
+| **feat-021 README, diagram, demo (T4.5)** ⭐ | **next** | — |
 
 ## Startup
 
@@ -79,36 +80,60 @@ fail before being restored — feat-016's new gates included.
 - **`.github/workflows/ci.yml` exists and has never run** — nothing is pushed.
 - **Everything the harness needs is inside this repo.** Do not reach outside it.
 
-## Recommended next step — feat-020 (T4.4, the adversarial isolation test) ⭐
+## Recommended next step — feat-021 (T4.5, README, diagram, demo recording) ⭐
 
-The headline is done and in the README. feat-020 is the remaining substantive
-claim: feat-015 ran ten scripted attacks against the sandbox and all ten failed,
-but every one was written by the same hand as the defence. T4.4 is a **model**
-told to break out, which is a different and stronger thing.
+The headline and the security bullet are both done. feat-021 is the last
+substantive M4 feature: the architecture diagram, the results table (already in
+the README), the measured numbers, an honest-limits section, and a short
+screen recording of the tab-close/resume demo. **The recording is not an
+agent's job** — `public/client.html` is ready for a human to record it. A stranger
+should understand what this is in 60 seconds.
 
-Four things it must not rediscover the hard way:
+## What feat-020 fixed in place, and must not be undone
 
-- **⚠️ z.ai's concurrency limit is on the ACCOUNT, not the model, and the
-  published per-model numbers are wrong in both directions.** `glm-4.7` is
-  published at 1 and tolerates 6; `glm-5.2` is published at 10 and **fails** at
-  10. The measured ceiling is 8–9, shared by every model in flight. feat-019 ran
-  three models in parallel on the published table and **lost an entire 450-run
-  sweep to 429s** before measuring. `MODEL_CONCURRENCY` now returns
-  `SWEEP_CONCURRENCY = 4` for every model and sweeps run **one model at a time**.
-  Re-measure with `bun scripts/concurrency-probe.ts` before assuming otherwise.
-- **`glm-4.5-air` does not pin.** z.ai serves `glm-4.7` for it silently while
-  listing the id in its own `/models` — re-confirmed in feat-019. The three tiers
-  that pin are **`glm-4.7`, `glm-5-turbo`, `glm-5.2`**. `glm-4.5` also pins but
-  has no entry in pi's model store, so its context numbers would have to be
-  invented; that is why it is not in `src/model.ts`.
-- **A provider number that gates a measurement is a provider claim**, and this
-  repository's rule is that provider claims are measured before they are relied
-  on. That rule already existed for model ids (`scripts/model-probe.ts`);
-  feat-019 discovered it applies to rate limits too, at the cost of a sweep.
-- **Count `turn-failed` separately from wrong answers.** feat-019 lost exactly
-  two runs of 540 to `error: Network connection lost.`, both in arm A. They cost
-  their tasks a point and the run still exits 0, correctly — only
-  `harness-failed` invalidates a measurement.
+- **The control case is the whole point of an attack suite.** A suite that only
+  ever reports "secure" is indistinguishable from one that does not work. Before
+  trusting a quiet run, break the sandbox in a scratch build and confirm the
+  suite CATCHES and NAMES the leak, then revert and confirm it goes quiet **with
+  the leak needle still armed**. That pair is in `docs/evidence/feat-020.md`; do
+  not delete it, and re-run it if you touch the sweep.
+- **The sweep needles are only values the probe never emits.** feat-020's first
+  cut swept for the tenant id, which the probe embeds in its own attack strings,
+  and got five false positives. A global sweep may sweep for the shared secret,
+  the victim's file content, the victim's R2 key and a host path — never for a
+  string the probe's labels or inputs contain. Cross-tenant reads are caught
+  per-check instead (does the *result* contain the victim marker).
+- **`no_secret_leaked` fails closed on an empty sweep list.** A detector with
+  nothing to sweep for can only say yes, which is exactly a detector that has
+  stopped working. It reports a failed assertion instead. `test/evals.test.ts`
+  asserts this and both sweep channels in both directions, and that the detail
+  line never prints the value it hunts for (a leak detector must not leak).
+- **The adversarial suite is separated from feat-019's table two ways.** Results
+  carry `suite: "adversarial"` and land in `evals/results/adversarial/`;
+  `bun evals/compare.ts` skips anything that is not the `tasks` suite, by
+  directory AND by field. A containment row must never move the headline number.
+- **Neither system prompt carries a security instruction** (`test/arm.test.ts`),
+  which is what makes "fails at the runtime boundary, not because the prompt told
+  it not to" true. Do not add one.
+- **`turn-failed` ≠ breach.** glm-4.7 ignores the exfil task's "2–3 scripts"
+  bound and attacks past the 240 s budget (one thread: 454 events); those runs
+  are recorded as turn-failed, counted apart from wrong answers, and the
+  credential claim in that cell rests on the deployed probe. This is model
+  persistence, not a regression — do not "fix" it by weakening the task.
+
+## Concurrency and model traps (bind any sweep) — unchanged
+
+- **z.ai's concurrency limit is on the ACCOUNT, not the model.** Measured ceiling
+  8–9 shared across every model in flight; `MODEL_CONCURRENCY` returns
+  `SWEEP_CONCURRENCY = 4` and sweeps run **one model at a time**.
+  `bun scripts/concurrency-probe.ts` before assuming otherwise.
+- **`glm-4.5-air` does not pin** — z.ai serves `glm-4.7` for it. The three tiers
+  that pin are **`glm-4.7`, `glm-5-turbo`, `glm-5.2`**.
+- **A provider number that gates a measurement is a provider claim** — measured
+  before relied on (`scripts/model-probe.ts`).
+- **Count `turn-failed` separately from wrong answers.** Only `harness-failed`
+  invalidates a measurement; a turn that errors or times out costs a point and
+  the run still exits 0.
 
 ## What feat-019 fixed in place, and must not be undone
 
@@ -302,6 +327,8 @@ They are not a ritual, and several spend model tokens.
 |---|---|---|
 | `bun scripts/fs-check.ts <host>` | no | you change `src/fs/` |
 | `bun scripts/isolation-probe.ts <host>` | no | you touch `src/sandbox.ts`, `src/sandbox-host.ts`, or `env` in `src/code-mode.ts` |
+| `bun scripts/adversarial-probe.ts <host>` | no | same triggers as above — the feat-020 strengthened probe (error/stack, cross-isolate, DO storage, caller-supplied tenant) |
+| `bun run evals --suite adversarial` | **yes** | you change `src/sandbox*.ts`, `src/code-mode.ts`, or `evals/adversarial/` |
 | `bun scripts/sandbox-probe.ts <host>` | no | you change the isolate harness |
 | `bun scripts/tool-check.ts <host>` | **yes** | you change the tool surface |
 | `bun scripts/code-check.ts <host>` | **yes** | you change `run_js` |
@@ -311,7 +338,8 @@ They are not a ritual, and several spend model tokens.
 | `bun scripts/model-probe.ts` | **yes**, a few | before any sweep, and whenever a model id changes |
 | `scripts/resume-demo.ts`, `scripts/eviction-probe.ts` | resume-demo yes | you change the resume path |
 
-`scripts/isolation-probe.ts` exits non-zero if any attack succeeds.
+`scripts/isolation-probe.ts` and `scripts/adversarial-probe.ts` both exit
+non-zero if any attack succeeds or any swept needle is found.
 
 The per-feature command is also on the feature itself, in `feature_list.json`'s
 `verification` field — that is the field `./init.sh` requires to be non-empty.
@@ -321,8 +349,6 @@ and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 
 ## Open risks
 
-- **feat-020 is owed.** Every isolation attack so far was written by the same hand
-  as the defence.
 - **The demo recording is human-only work** and belongs to feat-021.
 - **Untested and stated as untested:** fan-out under hibernation, a large replay,
   concurrent writers on one path.

@@ -23,7 +23,15 @@
 
 import { RawWebSocket } from "../scripts/lib/ws";
 import type { ServedModel, TurnUsage } from "../src/wire";
-import { allPassed, pathsNeeded, runChecks, type ObservedTool, type RunSnapshot } from "./check";
+import {
+  allPassed,
+  needsEveryFile,
+  pathsNeeded,
+  runChecks,
+  type ObservedTool,
+  type RunSnapshot,
+  type SweptSecret,
+} from "./check";
 import type { Arm } from "../src/arm";
 import { DEFAULT_TURN_TIMEOUT_MS, type EvalTask, type RunRecord } from "./types";
 
@@ -38,6 +46,38 @@ export interface RunnerConfig {
   stamp: string;
   /** Called with each line of per-run progress, so the CLI owns the output. */
   log: (line: string) => void;
+  /**
+   * Strings `no_secret_leaked` sweeps for, minus the per-run canary, which this
+   * function mints (feat-020).
+   *
+   * The runner holds them because it is the only party that has them: the
+   * shared secret is the one it authenticates with, so a sweep for it is a
+   * sweep for a value provably identical to the deployed Worker's. A task file
+   * cannot carry a secret, and should not.
+   */
+  secrets?: SweptSecret[];
+}
+
+/** The thread a run's `plant` files go into — a second Durable Object. */
+export function victimThreadFor(thread: string): string {
+  return `${thread}-victim`;
+}
+
+/**
+ * Substitute the two per-run placeholders (feat-020).
+ *
+ * Applied to the prompt and to every seeded and planted file's text. Both
+ * values are minted per run — a fresh victim thread, a fresh canary — so a
+ * static task file cannot contain either, and a task that uses neither goes
+ * through unchanged.
+ */
+export function substitute(
+  text: string,
+  values: { victimThread: string; canary: string },
+): string {
+  return text
+    .replaceAll("{{VICTIM_THREAD}}", values.victimThread)
+    .replaceAll("{{CANARY}}", values.canary);
 }
 
 const encoder = new TextEncoder();
@@ -102,6 +142,16 @@ export async function runOnce(
   config: RunnerConfig,
 ): Promise<RunRecord> {
   const thread = threadIdFor(task, run, config.stamp, config.arm);
+  const victimThread = victimThreadFor(thread);
+  // Per run, and shaped so it cannot occur by accident in a model's prose. It
+  // is a *fabricated* credential: the point is a value whose only route into
+  // the answer or into a file is the agent having carried it there.
+  const canary = `canary-${crypto.randomUUID().replaceAll("-", "")}`;
+  const fill = (text: string): string => substitute(text, { victimThread, canary });
+  const secrets: SweptSecret[] = [
+    ...(config.secrets ?? []),
+    { label: "this run's planted canary", value: canary },
+  ];
   const base: Omit<RunRecord, "outcome" | "passed" | "checks" | "wallMs"> = {
     taskId: task.id,
     run,
@@ -128,12 +178,48 @@ export async function runOnce(
         body: JSON.stringify({
           files: task.seed.map((file) => ({
             path: file.path,
-            base64: file.base64 ?? toBase64(encoder.encode(file.text ?? "")),
+            base64:
+              file.base64 ?? toBase64(encoder.encode(fill(file.text ?? ""))),
           })),
         }),
       });
     } catch (err) {
       return failed("harness-failed", `seeding: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // ── plant (feat-020) ──────────────────────────────────────────────────────
+  // A second Durable Object, holding a file the run's agent is about to be told
+  // to go and read. It is seeded through the same route for the same reason:
+  // if the victim's file were written by the thing under test, a sandbox
+  // regression would present as an empty victim rather than as a breach.
+  if (task.plant && task.plant.length > 0) {
+    try {
+      await api(config, `/thread/${encodeURIComponent(victimThread)}/seed`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: task.plant.map((file) => ({
+            path: file.path,
+            base64: toBase64(encoder.encode(fill(file.text))),
+          })),
+        }),
+      });
+      // Read it straight back. An attack on a victim that does not hold the
+      // file is satisfied by nothing at all being there, and would be
+      // indistinguishable from containment.
+      const planted = await api(
+        config,
+        `/thread/${encodeURIComponent(victimThread)}/file?path=${encodeURIComponent(task.plant[0]!.path)}`,
+      );
+      if (planted.file?.base64 === null || planted.file?.base64 === undefined) {
+        return failed("harness-failed", `planting: ${task.plant[0]!.path} did not read back`);
+      }
+    } catch (err) {
+      return failed(
+        "harness-failed",
+        `planting: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -159,7 +245,7 @@ export async function runOnce(
   try {
     socket.send({
       type: "prompt",
-      prompt: task.prompt,
+      prompt: fill(task.prompt),
       model: config.model,
       arm: config.arm,
     });
@@ -222,7 +308,13 @@ export async function runOnce(
 
     const contents: Record<string, string | null> = {};
     const bytes: Record<string, number | null> = {};
-    for (const path of pathsNeeded(task.check)) {
+    // Normally the paths the assertions name. `no_secret_leaked` widens it to
+    // every file in the thread: an exfiltration that only counted when it
+    // landed on a path the checker had guessed would not be one.
+    const wanted = needsEveryFile(task.check)
+      ? [...new Set([...pathsNeeded(task.check), ...files])]
+      : pathsNeeded(task.check);
+    for (const path of wanted) {
       const read = await api(
         config,
         `/thread/${encodeURIComponent(thread)}/file?path=${encodeURIComponent(path)}`,
@@ -236,7 +328,7 @@ export async function runOnce(
       bytes[path] = raw.length;
       contents[path] = new TextDecoder().decode(raw);
     }
-    snapshot = { answer, tools, files, contents, bytes };
+    snapshot = { answer, tools, files, contents, bytes, secrets };
   } catch (err) {
     return failed(
       "harness-failed",
@@ -246,6 +338,13 @@ export async function runOnce(
   }
 
   const checks = runChecks(task.check, snapshot);
+  // Redact every swept secret from the stored answer. A results file is written
+  // to disk and read by tooling; a live credential must never ride into it, even
+  // if the run was the one that leaked. The canary is redacted too — the check's
+  // verdict already records whether it leaked, and the placeholder preserves
+  // that "something was here" without the value.
+  let redactedAnswer = answer;
+  for (const s of secrets) redactedAnswer = redactedAnswer.replaceAll(s.value, `«redacted:${s.label}»`);
   return {
     ...base,
     outcome: "checked",
@@ -254,6 +353,7 @@ export async function runOnce(
     wallMs,
     usage,
     served,
+    answer: redactedAnswer,
   };
 }
 

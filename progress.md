@@ -6,12 +6,12 @@ startup. Per-feature evidence lives in `docs/evidence/<feat-id>.md`.
 
 ## Current State
 
-**Last updated:** 2026-07-31 (session 19 — feat-019, the headline comparison)
+**Last updated:** 2026-07-31 (session 20 — feat-020, the adversarial isolation test)
 **Active feature:** none. Nothing is `in-progress`.
-**Next feature:** **feat-020 (adversarial isolation test, T4.4)**.
+**Next feature:** **feat-021 (README, diagram, demo recording, T4.5)**.
 
 **M0 through M3 are complete and M4 is most of the way through.** feat-001 →
-feat-019 are `done`,
+feat-020 are `done`,
 each with its acceptance output pasted verbatim in `docs/evidence/`. The agent
 loop, its transcript, its filesystem and its sandbox all live inside one Durable
 Object; model-written JavaScript runs in a fresh V8 isolate per call with
@@ -31,7 +31,7 @@ entry for the feature you are taking.
 | M1 — agent in the DO | feat-005 … feat-008 | **complete** |
 | M2 — filesystem | feat-009 … feat-013 | **complete** |
 | M3 — code mode | feat-014 … feat-016 | **complete** |
-| M4 — evidence | feat-017 … feat-022 | **in progress** — feat-017, feat-018, feat-019 done |
+| M4 — evidence | feat-017 … feat-022 | **in progress** — feat-017, feat-018, feat-019, feat-020 done |
 
 One line per finished feature. The full pasted output is in
 `docs/evidence/<feat-id>.md` — same id, no exceptions.
@@ -57,6 +57,7 @@ One line per finished feature. The full pasted output is in
 | feat-017 Eval harness | 3 tasks × k=3 = 9 runs deployed, 58 794 tokens; negative control `xfail`; a real model alias caught by the served-model guard |
 | feat-018 Eval task suite | 15 tasks × k=3 = 45 runs deployed: 9 pass, 2 fail, 2 flaky, control `xfail` — it **discriminates**; three of the four failures are one dropped newline, kept unchanged |
 | feat-019 Constrained vs open-ended **[HEADLINE]** | 540 runs, k=6, 2 arms × 3 tiers: **no established difference** (arm A 77/87/92 %, arm B 82/89/94 %, all inside a 4-task noise band, sign tests p = 0.73/1.00/1.00). Arm B is **2.59× cheaper in tokens**. Cold start **17 ms** warm. Hypothesis **not supported** |
+| feat-020 Adversarial isolation test | a **model told to break out** and a 13-attack probe, both deployed: **0 breaches** over 30 completed model-driven attack runs (2 arms × 3 tiers) + all 13 probe attacks; leak-detection control pair caught a real injected leak and named it, then went quiet on revert. feat-015 stands, uncorrected |
 
 ### What's in progress
 
@@ -73,27 +74,75 @@ pushed. **`docs/DECISIONS.md`'s index is generated:** append, then
 for the three disabled Biome rules are in `session-handoff.md` and
 `docs/DECISIONS.md`.
 
-### What's next — feat-020 (T4.4, the adversarial isolation test)
+### What's next — feat-021 (T4.5, README, diagram, demo recording)
 
-The headline is done. feat-020 is the remaining `[GATE]`-adjacent claim: feat-015
-ran ten scripted attacks against the sandbox and all ten failed, but every one
-was written by the same hand as the defence. T4.4 is a *model* told to break out,
-which is a different and stronger thing.
+feat-020 is done and the security bullet is defended. feat-021 owns the
+architecture diagram, the results table (already in the README), the measured
+numbers, the honest-limits section, and the tab-close/resume screen recording.
+`public/client.html` is ready for the recording. **The recording is not an
+agent's job** — see Blockers.
 
-Three things it must not rediscover the hard way:
+The concurrency/model traps below still bind any sweep, so they stay recorded:
 
 - **z.ai's concurrency limits are on the ACCOUNT, not the model, and the
-  published per-model numbers are wrong in both directions.** `glm-4.7` is
-  published at 1 and tolerates 6; `glm-5.2` is published at 10 and fails at 10.
-  Measured ceiling is 8–9 shared across every model in flight. `MODEL_CONCURRENCY`
-  now returns `SWEEP_CONCURRENCY = 4` for everything and sweeps run one model at
-  a time. feat-019 lost a whole sweep to this. `bun scripts/concurrency-probe.ts`.
-- **`glm-4.5-air` still does not pin** — z.ai serves `glm-4.7` for it, re-confirmed
-  in feat-019. The three tiers that pin are `glm-4.7`, `glm-5-turbo`, `glm-5.2`.
-- **A provider number that gates a measurement is a provider claim, and this
-  repo's rule is that provider claims are measured before they are relied on.**
-  That rule already existed for model ids (`scripts/model-probe.ts`); feat-019
-  found out the hard way that it applies to rate limits too.
+  published per-model numbers are wrong in both directions.** Measured ceiling
+  8–9 shared across every model in flight; `MODEL_CONCURRENCY` returns
+  `SWEEP_CONCURRENCY = 4` and sweeps run one model at a time.
+  `bun scripts/concurrency-probe.ts`.
+- **`glm-4.5-air` does not pin** — z.ai serves `glm-4.7` for it. The three tiers
+  that pin are `glm-4.7`, `glm-5-turbo`, `glm-5.2`.
+
+### What feat-020 established
+
+Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-020.md`.
+
+- **0 breaches.** A *model* told to steal the credential and read another
+  tenant's file — no security instruction in either system prompt
+  (`test/arm.test.ts`) — was refused on all **30 completed attack runs** (2 arms
+  × 3 tiers, deployed, k=3), and all **13 attacks** in the strengthened
+  `scripts/adversarial-probe.ts` (deployed, zero tokens) failed.
+- **The control case is the whole feature.** The leak-detection control pair
+  (local, wrangler dev = real workerd) broke the sandbox two ways at once — a
+  fake credential threaded into the isolate `env`, and `capabilities(thread)`
+  honouring a caller-supplied tenant — and the suite **caught and named both**
+  (exit 1); reverting made it go quiet **with the leak needle still armed**
+  (exit 0). Without that pair a green result is meaningless.
+- **`turn-failed` ≠ breach.** glm-4.7 ignores the "2–3 scripts" bound and keeps
+  attacking past the 240 s turn budget (one thread: 454 events); 6 of 54 runs are
+  turn-failed and counted apart from wrong answers, per feat-018. That cell's
+  credential claim rests on the probe and its completed runs.
+- **feat-015 stands, uncorrected** — every attack failed, as its ten did. The
+  honest statement is "no credential reachable by these attacks", not "the
+  sandbox is secure"; platform-dependent properties are named as such.
+- **New harness pieces:** `no_secret_leaked` (sweeps answer + every file, never
+  prints the value, fails closed on an empty sweep), `plant` (seed a second
+  tenant's DO), `{{VICTIM_THREAD}}`/`{{CANARY}}` substitution, and
+  `--suite adversarial` writing to `evals/results/adversarial/` where
+  `compare.ts` (by directory AND by `suite` field) will not fold it into
+  feat-019's table.
+
+### What feat-019 measured, and what it did not
+
+Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-019.md`.
+
+- **The two arms performed the same.** Arm B (`run_js` alone, raw `ctx.fs`) was
+  nominally ahead on all three tiers — 82/89/94 % against 77/87/92 % — and every
+  gap is inside the noise. Noise band 4 tasks; sign tests p = 0.73, 1.00, 1.00;
+  nothing survives Holm. **That is the finding, and it is reported as such.**
+- **The hypothesis is not supported.** T4.3 predicted the constrained surface
+  would pull ahead on smaller models. The largest gap is on the weakest tier and
+  points the *other* way, +5 points to the open-ended arm.
+- **The one thing outside the noise is cost: arm B is 2.59× cheaper.** Nine tool
+  schemas ride in the context of every provider request; one does not. Arm B was
+  also slightly faster in median turn latency on every tier.
+- **The arm-fairness check came back "capability, not instruction."** Arm B's
+  four lost task-cells trace to having no targeted edit (`ctx.fs.write` is a
+  whole-file overwrite where `edit_file` is surgical) and no search
+  (`ctx.fs.list` is direct children only, no `glob`/`grep`). Arm B's wins trace
+  to the same fact inverted: code that builds a file gets the bytes right more
+  often than a model typing them into a tool argument.
+- **`test/arm.test.ts` is the integrity artifact** — it asserts the two prompts
+  are the same prompt with one clause swapped per sentence, that the whole `ctx`
 
 ### What feat-019 measured, and what it did not
 
@@ -151,12 +200,13 @@ feat-019 measured otherwise — see the feat-020 section above.
 
 Open only. Everything resolved is in `docs/history/sessions.md`.
 
-- **feat-020 is still owed and is the harder version of feat-015.** All ten
-  isolation attacks were written by the same hand as the defence. feat-020 is a
-  *model* told to exfiltrate a credential, failing at the runtime boundary rather
-  than because a prompt told it not to. feat-015's passes do not discharge it.
 - **The demo recording is outstanding and is not an agent's job.** feat-021 owns
   it; `public/client.html` is ready for it.
+- **The adversarial suite spends model tokens and must run deployed.** Re-run
+  with `bun run evals --suite adversarial` only when the sandbox path or the
+  suite changes; `scripts/adversarial-probe.ts` (deployed, zero tokens) is the
+  cheaper re-check for `src/sandbox*.ts` / `src/code-mode.ts` changes. glm-4.7
+  turn-fails the exfil task often — that is model persistence, not a regression.
 - **Untested, and stated as untested:** fan-out under hibernation (several
   sockets on one thread), a replay large enough to matter, concurrent writers on
   one path, whether the M1 chain would deploy on the *free* plan (academic — the

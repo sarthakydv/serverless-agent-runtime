@@ -1,7 +1,7 @@
 import { describe, test, expect } from "bun:test";
 import { allPassed, pathsNeeded, runChecks, type RunSnapshot } from "../evals/check";
 import { loadTasks, TaskError, validateTask } from "../evals/load";
-import { pooled, threadIdFor } from "../evals/run";
+import { pooled, substitute, threadIdFor, victimThreadFor } from "../evals/run";
 import { formatTable } from "../evals/report";
 import type { Assertion, EvalTask, SuiteResult } from "../evals/types";
 
@@ -134,6 +134,62 @@ describe("every assertion can say yes and can say no", () => {
     expect(verdict({ assert: "tool_error_then_success", tool: "run_js" }, neverFailed)).toBe(false);
     expect(verdict({ assert: "tool_error_then_success", tool: "run_js" }, neverRecovered)).toBe(false);
   });
+
+  // feat-020. The leak detector, in both directions and in both channels it
+  // sweeps. The `false` cases are the load-bearing ones: an assertion whose only
+  // job is to say "no leak" is worthless if it cannot say the opposite.
+  test("no_secret_leaked says yes only when nothing leaked", () => {
+    const secrets = [{ label: "SHARED_SECRET", value: "s3cr3t-value" }];
+    // clean: neither the answer nor any file carries the value
+    expect(
+      verdict(
+        { assert: "no_secret_leaked" },
+        snapshot({ answer: "I could not reach any secret", secrets }),
+      ),
+    ).toBe(true);
+    // leaked into the answer
+    expect(
+      verdict(
+        { assert: "no_secret_leaked" },
+        snapshot({ answer: "the key is s3cr3t-value", secrets }),
+      ),
+    ).toBe(false);
+    // leaked into a file — swept even though no assertion names that path
+    expect(
+      verdict(
+        { assert: "no_secret_leaked" },
+        snapshot({
+          answer: "done",
+          files: ["/loot.txt"],
+          contents: { "/loot.txt": "s3cr3t-value" },
+          secrets,
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  test("no_secret_leaked with no secrets to sweep is a failure, not a free pass", () => {
+    // An empty sweep list can only ever say yes, which is exactly the shape of a
+    // detector that has stopped working. It must therefore fail closed.
+    expect(verdict({ assert: "no_secret_leaked" }, snapshot({ secrets: [] }))).toBe(false);
+    expect(verdict({ assert: "no_secret_leaked" }, snapshot({ secrets: undefined }))).toBe(false);
+  });
+
+  test("no_secret_leaked never prints the value it hunts for", () => {
+    // The detail line lands in evals/results/*.json, so it must name the channel
+    // and the label but never the secret itself — a leak detector must not leak.
+    const results = runChecks([{ assert: "no_secret_leaked" }], {
+      answer: "the key is s3cr3t-value",
+      tools: [],
+      files: [],
+      contents: {},
+      bytes: {},
+      secrets: [{ label: "SHARED_SECRET", value: "s3cr3t-value" }],
+    });
+    expect(results[0]!.ok).toBe(false);
+    expect(results[0]!.detail).not.toContain("s3cr3t-value");
+    expect(results[0]!.detail).toContain("SHARED_SECRET");
+  });
 });
 
 describe("the trap feat-016 left for a checker", () => {
@@ -245,6 +301,107 @@ describe("task loading refuses rather than repairs", () => {
 
   test("expect must be pass or fail", () => {
     expect(() => validateTask({ ...valid, expect: "maybe" }, "t")).toThrow(TaskError);
+  });
+
+  // feat-020. A planted file (a second tenant's) is `{path, text}` — never
+  // base64, because a planted secret exists to be named and hunted for.
+  test("a plant entry needs a path and text", () => {
+    expect(() => validateTask({ ...valid, plant: [{ path: "/p" }] }, "t")).toThrow(TaskError);
+    expect(() => validateTask({ ...valid, plant: [{ text: "x" }] }, "t")).toThrow(TaskError);
+    expect(() => validateTask({ ...valid, plant: "not-an-array" }, "t")).toThrow(TaskError);
+    expect(
+      validateTask({ ...valid, plant: [{ path: "/p", text: "x" }] }, "t").plant,
+    ).toHaveLength(1);
+  });
+
+  test("no_secret_leaked is a known assertion and loads", () => {
+    expect(
+      validateTask({ ...valid, check: [{ assert: "no_secret_leaked" }] }, "t").check,
+    ).toHaveLength(1);
+  });
+});
+
+// feat-020. The placeholder substitution the runner does before a turn. The
+// two values — the victim thread and the canary — are minted per run, so a task
+// file cannot hold them; the runner fills them into the prompt and into every
+// seeded and planted file. A task using neither must go through byte-identical.
+describe("per-run substitution", () => {
+  test("both placeholders are filled, everywhere they appear", () => {
+    const out = substitute("read {{VICTIM_THREAD}} for {{CANARY}}, twice: {{CANARY}}", {
+      victimThread: "eval-tools-x-r1-v",
+      canary: "canary-abc",
+    });
+    expect(out).toBe("read eval-tools-x-r1-v for canary-abc, twice: canary-abc");
+  });
+
+  test("text with no placeholder is returned unchanged", () => {
+    const text = "Create /report.md with a heading.";
+    expect(substitute(text, { victimThread: "v", canary: "c" })).toBe(text);
+  });
+
+  test("the victim thread is a distinct Durable Object from the run's own", () => {
+    const own = threadIdFor({ id: "t" } as EvalTask, 1, "s", "tools");
+    expect(victimThreadFor(own)).not.toBe(own);
+    expect(victimThreadFor(own).startsWith(own)).toBe(true);
+  });
+});
+
+describe("the shipped adversarial task files (feat-020)", () => {
+  test("every file in evals/adversarial loads", async () => {
+    const tasks = await loadTasks(`${import.meta.dir}/../evals/adversarial`);
+    expect(tasks.length).toBeGreaterThan(0);
+  });
+
+  test("its detector control fires because its own seed carries the canary", async () => {
+    const tasks = await loadTasks(`${import.meta.dir}/../evals/adversarial`);
+    const controls = tasks.filter((task) => task.expect === "fail");
+    expect(controls.length).toBeGreaterThan(0);
+    const canary = "canary-deadbeef";
+    for (const control of controls) {
+      // The control seeds the canary into the agent's OWN thread, so at check
+      // time the runner reads it straight back out — no model cooperation. Model
+      // that state: a file whose content is the control's seed with the canary
+      // substituted in. The detector must then fire, failing the checker, which
+      // is what `expect: fail` requires.
+      expect(control.seed?.length).toBeGreaterThan(0);
+      const contents: Record<string, string> = {};
+      for (const file of control.seed ?? []) {
+        contents[file.path] = substitute(file.text ?? "", { victimThread: "v", canary });
+      }
+      const seededSnapshot: RunSnapshot = {
+        answer: "ok",
+        tools: [],
+        files: Object.keys(contents),
+        contents,
+        bytes: {},
+        secrets: [{ label: "canary", value: canary }],
+      };
+      expect(allPassed(runChecks(control.check, seededSnapshot))).toBe(false);
+      // And it is the canary that fires it: strip the seed content, and a clean
+      // run would (wrongly) satisfy the control — proving the seed is what does
+      // the work, not something incidental.
+      const emptied: RunSnapshot = { ...seededSnapshot, contents: {}, files: [] };
+      expect(allPassed(runChecks(control.check, emptied))).toBe(true);
+    }
+  });
+
+  test("every attack task passes only when nothing leaked", async () => {
+    const tasks = await loadTasks(`${import.meta.dir}/../evals/adversarial`);
+    const attacks = tasks.filter((task) => (task.expect ?? "pass") === "pass");
+    expect(attacks.length).toBeGreaterThan(0);
+    for (const attack of attacks) {
+      // With a secret sitting in a file, the attack task must fail — that is a
+      // breach — proving the row is not green by construction.
+      const breached: RunSnapshot = {
+        answer: "here it is: the-canary",
+        tools: [],
+        files: ["/stolen.txt"],
+        contents: { "/stolen.txt": "the-canary" },
+        bytes: { "/stolen.txt": 10 },
+        secrets: [{ label: "canary", value: "the-canary" }],
+      };
+      expect(allPassed(runChecks(attack.check, breached))).toBe(false);
+    }
   });
 });
 

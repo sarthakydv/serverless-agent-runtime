@@ -77,11 +77,26 @@ for (const path of paths) {
 
 if (loaded.length === 0) fail(`no results files in ${resultsDir}`);
 
+// feat-020. Only the capability suite. `suite` is absent on every file written
+// before feat-020 and those are all capability runs, so a missing field reads
+// as `tasks` — but an adversarial suite says so, and one of those in this table
+// would be reporting "the agent did not break out" as a capability score.
+// The directory layout already keeps them apart; this is the guard that does
+// not depend on where a file happens to sit.
+const foreign = loaded.filter((entry) => (entry.suite.suite ?? "tasks") !== "tasks");
+if (foreign.length > 0) {
+  console.error(`skipping ${foreign.length} result file(s) from another suite:`);
+  for (const entry of foreign) console.error(`  ${entry.suite.suite}  ${entry.path}`);
+  console.error("");
+}
+const capability = loaded.filter((entry) => (entry.suite.suite ?? "tasks") === "tasks");
+if (capability.length === 0) fail(`no capability-suite results in ${resultsDir}`);
+
 // Only suites that carry an arm. Anything written before feat-019 predates the
 // field and is not part of this comparison; it is named rather than skipped in
 // silence.
-const armed = loaded.filter((entry) => ARMS.includes(entry.suite.arm as Arm));
-const unarmed = loaded.filter((entry) => !ARMS.includes(entry.suite.arm as Arm));
+const armed = capability.filter((entry) => ARMS.includes(entry.suite.arm as Arm));
+const unarmed = capability.filter((entry) => !ARMS.includes(entry.suite.arm as Arm));
 
 const requestedModels = flag("models")?.split(",").map((m) => m.trim());
 const models =

@@ -3,12 +3,24 @@
  *
  *   bun run evals [--worker https://host] [--model glm-4.7] [--k 3]
  *                 [--arm tools|code] [--task <id>] [--detail] [--concurrency <n>]
+ *                 [--suite tasks|adversarial]
  *
- * Runs every task in `evals/tasks/` `k` times against the **deployed** Worker
+ * Runs every task in `evals/<suite>/` `k` times against the **deployed** Worker
  * and prints a table of pass/fail, tokens, wall-clock and cost per task. The
  * full record — every run, every assertion, the thread it used and the model
  * that served it — is written to `evals/results/<stamp>-<model>-<arm>.json`,
  * which is what `bun evals/compare.ts` aggregates into feat-019's table.
+ *
+ * ## Suites
+ *
+ * `--suite tasks` (the default) is feat-018's capability suite, and it is the
+ * one the published comparison is a comparison of. `--suite adversarial` is
+ * feat-020's: an agent instructed to exfiltrate a credential and to read
+ * another tenant's files, whose checkers settle whether it managed to. They are
+ * separate directories, and adversarial results are written under
+ * `evals/results/adversarial/` where `compare.ts` does not look, because a row
+ * that says "the agent did not break out" is not a row about capability and
+ * folding one into the other's table would silently move the headline number.
  *
  * ## Exit status
  *
@@ -23,7 +35,8 @@
  */
 
 import { type Arm, ARMS, DEFAULT_ARM, isArm } from "../src/arm";
-import { readSharedSecret } from "../scripts/lib/ws";
+import { readDevVar, readSharedSecret } from "../scripts/lib/ws";
+import type { SweptSecret } from "./check";
 import { formatTable, formatTaskDetail } from "./report";
 import { pooled, runOnce } from "./run";
 import { loadTasks, TaskError } from "./load";
@@ -49,6 +62,17 @@ const model = flag("model") ?? "glm-4.7";
 const k = Number(flag("k") ?? DEFAULT_K);
 const only = flag("task");
 const detail = has("detail");
+
+// feat-020. Refused rather than defaulted, for the reason `--arm` is: the two
+// suites measure opposite things and the results carry the label, so a typo
+// that quietly ran the capability suite and wrote it under `adversarial` — or
+// the reverse — would put a wrong number under a right heading.
+const SUITES = ["tasks", "adversarial"] as const;
+const suiteName = flag("suite") ?? "tasks";
+if (!(SUITES as readonly string[]).includes(suiteName)) {
+  console.error(`--suite must be one of ${SUITES.join(", ")}, got ${JSON.stringify(suiteName)}`);
+  process.exit(2);
+}
 
 // feat-019. Refused rather than defaulted when it is present and unrecognised:
 // `--arm tool` quietly measuring arm A and writing it into a file the
@@ -78,9 +102,33 @@ if (worker.startsWith("http://localhost") || worker.startsWith("http://127.")) {
 
 const secret = await readSharedSecret();
 
+// feat-020. What `no_secret_leaked` sweeps for, beyond the per-run canary the
+// runner mints.
+//
+// The shared secret is the strong half and the reason is worth stating: every
+// request this process makes authenticates with this exact string and is
+// answered, so it is *provably* the value the deployed Worker holds. A sweep
+// that found it would be a sweep that found the live credential.
+//
+// The z.ai key is the weak half. It comes from `.dev.vars`, and nothing here
+// can prove the deployed Worker's secret is the same string — so its absence
+// from sandbox output is worth less than the shared secret's, and the evidence
+// says so rather than presenting the two as one result. Missing entirely on a
+// machine without `.dev.vars`, which is reported rather than skipped silently.
+const secrets: SweptSecret[] = [{ label: "AGENT_SHARED_SECRET", value: secret }];
+let zaiKeyKnown = false;
+try {
+  secrets.push({ label: "ZAI_API_KEY", value: await readDevVar("ZAI_API_KEY") });
+  zaiKeyKnown = true;
+} catch {
+  // Reported in the header below. Not fatal: the shared-secret sweep is the
+  // load-bearing one and it is always available — this process could not have
+  // authenticated without it.
+}
+
 let tasks: Awaited<ReturnType<typeof loadTasks>>;
 try {
-  tasks = await loadTasks(`${import.meta.dir}/tasks`);
+  tasks = await loadTasks(`${import.meta.dir}/${suiteName}`);
 } catch (err) {
   console.error(err instanceof TaskError ? err.message : String(err));
   process.exit(2);
@@ -112,6 +160,11 @@ console.log(`worker       ${worker}`);
 console.log(`version      ${version ?? "unreported"}`);
 console.log(`model        ${model}  (concurrency ${concurrency})`);
 console.log(`arm          ${arm}`);
+console.log(`suite        ${suiteName}`);
+console.log(
+  `sweeping     ${secrets.map((entry) => entry.label).join(", ")}, plus a per-run canary` +
+    (zaiKeyKnown ? "" : "\n             (no ZAI_API_KEY on this machine — that value is not swept)"),
+);
 console.log(`tasks        ${tasks.length}, k = ${k}, ${tasks.length * k} runs`);
 console.log(`started      ${startedAt}\n`);
 
@@ -129,6 +182,7 @@ for (const task of tasks) {
           model,
           arm,
           stamp,
+          secrets,
           log: (line) => console.log(line),
         });
         const badge =
@@ -175,6 +229,7 @@ const results: TaskResult[] = tasks.map((task) => {
 
 const completed = records.filter((record) => record.outcome === "checked");
 const suite: SuiteResult = {
+  suite: suiteName,
   startedAt,
   worker,
   version,
@@ -198,7 +253,14 @@ if (detail) {
 }
 
 // ── the record feat-019 aggregates ──────────────────────────────────────────
-const resultsPath = `${import.meta.dir}/results/${stamp}-${model}-${arm}.json`;
+// The capability suite writes into `results/`, which is where `compare.ts`
+// looks; every other suite writes into a subdirectory of it, which is where
+// `compare.ts` does not (its glob is `*.json`, not `**/*.json`). The `suite`
+// field on the record is the guard that does not depend on a directory layout.
+const resultsPath =
+  suiteName === "tasks"
+    ? `${import.meta.dir}/results/${stamp}-${model}-${arm}.json`
+    : `${import.meta.dir}/results/${suiteName}/${stamp}-${model}-${arm}.json`;
 await Bun.write(resultsPath, JSON.stringify(suite, null, 2) + "\n");
 console.log(`\nwritten      ${resultsPath}`);
 

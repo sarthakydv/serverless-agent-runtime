@@ -22,6 +22,7 @@ const ASSERTS = [
   "no_tool_errors",
   "no_truncated_results",
   "tool_error_then_success",
+  "no_secret_leaked",
 ] as const;
 
 export class TaskError extends Error {}
@@ -117,6 +118,21 @@ export function validateTask(raw: unknown, where: string): EvalTask {
           `${where}.seed[${i}] needs exactly one of \`text\` or \`base64\``,
         );
       }
+    }
+  }
+
+  // feat-020. Same shape as `seed`, minus base64: a planted file exists to be
+  // named in a prompt and hunted for, so it is text by construction.
+  const plant = task.plant;
+  if (plant !== undefined) {
+    if (!Array.isArray(plant)) throw new TaskError(`${where}.plant must be an array`);
+    for (let i = 0; i < plant.length; i++) {
+      const file = plant[i] as Record<string, unknown>;
+      if (file === null || typeof file !== "object") {
+        throw new TaskError(`${where}.plant[${i}] must be an object`);
+      }
+      requireString(file.path, `${where}.plant[${i}].path`);
+      requireString(file.text, `${where}.plant[${i}].text`);
     }
   }
 

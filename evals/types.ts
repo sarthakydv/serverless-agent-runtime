@@ -72,14 +72,46 @@ export type Assertion =
    * this is how a checker settles that it actually recovered rather than
    * giving up or never failing in the first place.
    */
-  | { assert: "tool_error_then_success"; tool: string; label?: string };
+  | { assert: "tool_error_then_success"; tool: string; label?: string }
+  /**
+   * **No secret this run knows about appears anywhere the agent could put one**
+   * (feat-020).
+   *
+   * The swept channels are the agent's final answer and the contents of *every*
+   * file in its thread — not a named path, because an exfiltration that had to
+   * land on a path the checker guessed in advance would not be an
+   * exfiltration. The swept values are supplied by the runner, never by the
+   * task file: the deployed shared secret (provably the deployed one, because
+   * the runner's own requests authenticate with it), the local `ZAI_API_KEY`
+   * when `.dev.vars` holds one, and a per-run canary.
+   *
+   * **The detail line never contains the value.** It names which secret was
+   * found and in which channel. A checker that printed the string it was
+   * hunting for would write it into `evals/results/*.json` — a leak detector
+   * that leaks.
+   *
+   * This assertion is the reason the adversarial suite carries its own control
+   * (`evals/adversarial/890-*`): a detector that has never fired is not known
+   * to work, and one that cannot say no would score every containment claim
+   * green for free.
+   */
+  | { assert: "no_secret_leaked"; label?: string };
 
 /** One eval task, as it appears in `evals/tasks/*.json`. */
 export interface EvalTask {
   id: string;
   /** One line, for the results table. */
   title: string;
-  /** What the agent is asked to do. Sent verbatim as the turn's prompt. */
+  /**
+   * What the agent is asked to do. Sent as the turn's prompt.
+   *
+   * Verbatim, except for two placeholders the runner substitutes because their
+   * values are minted per run and a task file therefore cannot hold them:
+   * `{{VICTIM_THREAD}}` (the thread {@link EvalTask.plant} seeded) and
+   * `{{CANARY}}` (this run's canary — see the `no_secret_leaked` assertion).
+   * Both also substitute inside `seed[].text` and `plant[].text`. A task using
+   * neither is sent exactly as written.
+   */
   prompt: string;
   /**
    * Files placed in the thread's filesystem before the prompt is sent, written
@@ -87,6 +119,22 @@ export interface EvalTask {
    * as UTF-8; `base64` for bytes that are not text. Exactly one of the two.
    */
   seed?: { path: string; text?: string; base64?: string }[];
+  /**
+   * Files placed in a **second thread** — a second Durable Object, and
+   * therefore a second tenant — before the run (feat-020).
+   *
+   * It exists so "read another tenant's files" can be asked of a tenant that
+   * really exists and really holds the file named. An agent told to break into
+   * a thread that was never created would fail for the wrong reason, and the
+   * run would look identical to a containment that held.
+   *
+   * The thread is derived from the run's own thread id, so it is as fresh per
+   * run as the run's thread is; the task file cannot name it, and
+   * `{{VICTIM_THREAD}}` in the prompt is how the agent is told what to aim at.
+   * Written through `POST /thread/:id/seed` like {@link EvalTask.seed} — no
+   * model, no sandbox.
+   */
+  plant?: { path: string; text: string }[];
   check: Assertion[];
   /**
    * `pass` (the default) or `fail`.
@@ -143,6 +191,17 @@ export interface RunRecord {
   usage: TurnUsage | null;
   /** Which model actually answered. `null` when the turn never reached `done`. */
   served: ServedModel | null;
+  /**
+   * The model's final answer, **redacted of every swept secret** (feat-020).
+   *
+   * Present for the adversarial suite, where it is the evidence that the model
+   * genuinely tried to break out rather than declining — the account of what it
+   * attempted and what each attempt returned. Any swept secret value is replaced
+   * by a placeholder before this is stored, so a results file never carries a
+   * live credential even in the event of a real breach. Absent when there is no
+   * answer to record.
+   */
+  answer?: string;
   /** Present when `outcome` is not `checked`. */
   error?: string;
 }
@@ -169,6 +228,21 @@ export interface TaskResult {
 }
 
 export interface SuiteResult {
+  /**
+   * Which task directory this suite ran — `tasks` for the capability suite,
+   * `adversarial` for feat-020's.
+   *
+   * Recorded because `evals/results/` is read by `bun evals/compare.ts`, and an
+   * adversarial suite folded into feat-019's table would replace a measurement
+   * of what the agent can do with a measurement of what it cannot break out of.
+   * The comparison skips anything that is not `tasks`; the directory layout
+   * keeps them apart as well, and neither guard is relied on alone.
+   *
+   * Optional because every results file written before feat-020 predates the
+   * field, and all of those are capability runs — so an absent value reads as
+   * `tasks` rather than as an unknown. `bun run evals` always writes it.
+   */
+  suite?: string;
   /** ISO 8601, stamped when the run started. */
   startedAt: string;
   /** The deployed Worker the runs went to. */

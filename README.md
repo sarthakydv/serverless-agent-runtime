@@ -34,7 +34,12 @@ reimplementation built to understand the idea — not a fork and not a product.
 - **Capability-scoped sandbox.** Model-written code runs in a per-request
   isolate whose environment contains RPC proxies and no secrets. Tenant identity
   is bound at construction, so isolation is enforced by the runtime rather than
-  by prompt — including against an adversarial task that tries to break it.
+  by prompt. A model *told* to steal the credential and read another tenant's
+  file — with no security instruction in its prompt to stop it — was refused on
+  every completed run across two tool surfaces and three model tiers, alongside
+  13 scripted attacks; and the attack suite was first proven against a
+  deliberately-broken build, which it caught and named. See
+  [`docs/evidence/feat-020.md`](docs/evidence/feat-020.md).
 - **Resumable streams.** Close the tab mid-response, reopen, lose nothing.
 
 ## The measured result

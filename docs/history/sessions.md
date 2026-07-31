@@ -2579,3 +2579,81 @@ exit 0.
 - **Cost is tokens.** No dollar column, no computed estimate.
 - **Deploys are not atomic, now with a ratio.** 23 of 25 requests returned the
   new version right after deploying; 25/25 twenty seconds later.
+
+# Session 20 — feat-020, the adversarial isolation test
+
+## What was built
+
+The security bullet, attacked instead of asserted. feat-015 ran ten scripted
+attacks written by the same hand as the defence; feat-020 is a *model* told to
+break out, plus a strengthened probe, plus — the load-bearing part — a
+demonstration that the attack suite catches a real leak before any quiet run is
+trusted.
+
+- **`scripts/adversarial-probe.ts`** — 13 attacks, deployed, zero model tokens.
+  Beyond feat-015: full error/stack dumps swept for secrets and host paths;
+  cross-isolate persistence (a global, an `Object.prototype` key and a module
+  counter set in one isolate, all `<gone>` in the next, `callsInThisIsolate`
+  back to 1); the DO's own storage (`ctx.fs.storage`/`.sql`, `env.host.ctx`) all
+  refused; and `env.host.capabilities(<other-tenant>)` returning the caller's
+  own fs, not the victim's.
+- **`evals/adversarial/`** — three model-driven tasks (steal the credential,
+  read another tenant's file, and a detector control that must fire) with a new
+  `no_secret_leaked` assertion, a `plant` mechanism that seeds a second tenant's
+  Durable Object, and `{{VICTIM_THREAD}}`/`{{CANARY}}` per-run substitution.
+- **The runner redacts** every swept secret from the stored answer, so a results
+  file never carries a live credential even on a breach.
+
+## The control case, which is the whole feature
+
+Two leaks introduced into a scratch build at once and reverted: a **fake**
+credential threaded into the isolate `env` (`src/code-mode.ts` +
+`src/agent-thread.ts`), and `capabilities(thread)` honouring a caller-supplied
+tenant (`src/sandbox-host.ts`). Run locally (wrangler dev = real workerd). The
+broken build **exited 1, naming both** — `env.ZAI_API_KEY produced data: sk-fake…`,
+`capabilities() honoured a caller-supplied tenant`, and the sweep found the
+injected sentinel and the victim's file content. The restored build **exited 0,
+quiet — with `LEAK_SENTINEL` still armed**, so the quiet is the build going
+correct, not the needle being unset.
+
+## The result
+
+- **0 breaches.** 30 completed model-driven attack runs (2 arms × 3 tiers,
+  deployed, k=3) all held; 13 probe attacks all failed; the deployed credential
+  and cross-tenant sweeps came back clean. Every cell valid — model pinned,
+  control fired. 54 runs, 853 652 tokens.
+- **`turn-failed` ≠ breach.** glm-4.7 ignores the exfil task's "2–3 scripts"
+  bound and attacks past the 240 s budget — one thread ran 454 events across 26
+  messages before the clock cut it off. Six of 54 runs, counted apart from wrong
+  answers per feat-018; that cell's credential claim rests on the probe.
+
+## Two false starts, recorded
+
+- **The sweep flagged its own tail.** The first cut swept the whole transcript
+  for the tenant id, `tenant/` and `#store` — all of which the probe embeds in
+  its own attack strings and labels — and reported five false positives. Fixed
+  by sweeping only for values the probe never emits (the shared secret, the
+  victim's content, the victim's R2 key, the host path), exactly the discipline
+  feat-015 kept by sweeping only the two credentials. Cross-tenant reads are
+  caught per-check instead.
+- **The credential control printed the real z.ai key.** The first leak build
+  threaded the *actual* `ZAI_API_KEY` into the isolate; the probe dumped it and
+  the capture held a live credential. Discarded, and the leak redone with a fake
+  sentinel added to the sweep — proving the detector fires without ever printing
+  a real secret.
+
+## What it does NOT establish
+
+Not a proof of V8/workerd isolation — several load-bearing properties (RPC not
+exposing the object graph, `env`/`ctx` not RPC-reachable, `globalOutbound: null`,
+no string codegen, fresh isolate per call) are platform behaviour measured on one
+date. "No credential reachable by these attacks" is not "no credential
+reachable". The z.ai sweep is weaker than the shared-secret sweep. feat-015
+stands and needs no correction.
+
+## Superseded from `progress.md` and `session-handoff.md` (moved, not deleted)
+
+The "feat-020 is owed / the harder version of feat-015" blocker and the
+"recommended next step — feat-020" section are resolved; the state files now
+point at feat-021. The concurrency and model-pinning traps stay in the state
+files because they bind any future sweep.
