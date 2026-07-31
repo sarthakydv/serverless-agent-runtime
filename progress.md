@@ -87,14 +87,11 @@ for the three disabled Biome rules are in `session-handoff.md` and
    has to be driven live by a person. Deliberately not recorded here.
 2. **Publish.** Nothing has ever been pushed; `.github/workflows/ci.yml` has
    never executed. That is the repository owner's call, not a session's.
-3. **One owed fix, recorded in `docs/DECISIONS.md` entry `42`.**
-   `public/client.html`'s `SAME instance as before — nothing was evicted` line
-   compares the `resumed` frame against the `attached` frame of the *same*
-   connection, so it always reads `SAME` and its `DIFFERENT` branch is
-   unreachable. feat-021 did not change a shipped feature's page to make a demo
-   read better; `docs/DEMO.md` tells the recorder to read `instance=<uuid>` and
-   `boots=<n>` off the `attached` line instead. A future session can fix the
-   page by holding the last instance id seen on a *previous* connection.
+3. ~~One owed fix in `public/client.html`.~~ **Done** — see entry `43`. The
+   eviction verdict is now taken once per connection, on `attached`, against the
+   instance the previous connection saw, and
+   `test/client-instance-verdict.test.ts` covers both directions. It was watched
+   to fail 6/6 against the pre-fix page first.
 
 The concurrency/model traps below still bind any sweep, so they stay recorded:
 
@@ -108,7 +105,8 @@ The concurrency/model traps below still bind any sweep, so they stay recorded:
 
 ### What feat-021 delivered
 
-Full detail in `docs/DECISIONS.md` entry `42` and `docs/evidence/feat-021.md`.
+Full detail in `docs/DECISIONS.md` entries `42` and `43`, and
+`docs/evidence/feat-021.md`.
 
 - **The README leads with the measured result, not the hypothesis.** The
   headline is that the open-ended arm did the same work for **2.59× fewer
@@ -129,6 +127,12 @@ Full detail in `docs/DECISIONS.md` entry `42` and `docs/evidence/feat-021.md`.
   `http(s)` url.
 - **`docs/DEMO.md`** — the recording script. Durations measured against
   deployment `e6bad153`, not estimated.
+- **A follow-up fix in `public/client.html`** (entry `43`). Writing the demo
+  script surfaced a line that claimed more than it could check: the eviction
+  verdict compared a connection against itself, so it always read `SAME` and its
+  `DIFFERENT` branch was unreachable. It now compares against the previous
+  connection's saved instance. `test/client-instance-verdict.test.ts` runs the
+  page's real source and was watched to fail 6/6 before the fix.
 
 ### What feat-020 established
 
@@ -231,11 +235,10 @@ Open only. Everything resolved is in `docs/history/sessions.md`.
   delivered the script — `docs/DEMO.md`, six shots, exact commands, measured
   durations — and deliberately stopped there. `public/client.html` is ready for
   it. Read `docs/DEMO.md`'s "What the recording must not claim" before recording.
-- **`public/client.html` prints an instance-comparison line that only ever reads
-  `SAME`.** It compares the `resumed` frame against the `attached` frame of the
-  same connection. Not a correctness bug in resume — the resume path itself is
-  proved byte-for-byte in `docs/evidence/feat-008.md` — but the line must not be
-  narrated on camera. `docs/DECISIONS.md` entry `42` records the one-line fix.
+- ~~`public/client.html`'s instance-comparison line only ever reads `SAME`.~~
+  **Fixed**, entry `43`. The verdict is taken once per connection against the
+  previous connection's saved instance, and both directions are tested. Resume
+  itself was never affected.
 - **The adversarial suite spends model tokens and must run deployed.** Re-run
   with `bun run evals --suite adversarial` only when the sandbox path or the
   suite changes; `scripts/adversarial-probe.ts` (deployed, zero tokens) is the

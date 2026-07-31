@@ -307,7 +307,7 @@ bounds a specific claim above.
 ## Running it
 
 ```sh
-./init.sh                    # install, typecheck, lint, 442 tests, tracker state
+./init.sh                    # install, typecheck, lint, 448 tests, tracker state
 bun run dev                  # local wrangler dev
 bun run deploy               # deploy
 bun run evals --k 6 --arm code --model glm-5-turbo --detail

@@ -22,10 +22,13 @@
 
   ## What survives a closed tab, and what deliberately does not
 
-  `localStorage` keeps two things per thread: the highest `seq` this page has
-  rendered, and the text it rendered. Reopening restores the pane and sends
-  `{type:"resume", lastSeq}`, so the server replays only what was missed and the
-  pane ends up holding the whole answer exactly once.
+  `localStorage` keeps three things per thread: the highest `seq` this page has
+  rendered, the text it rendered, and the id and `boots` count of the Durable
+  Object instance the last connection talked to. Reopening restores the pane and
+  sends `{type:"resume", lastSeq}`, so the server replays only what was missed
+  and the pane ends up holding the whole answer exactly once — and the saved
+  instance is what lets the page say whether the object it came back to is the
+  one it left.
 
   **The secret is never stored.** It lives in the input and in memory, and
   reopening the tab means typing it again. It is a long-lived shared secret that
@@ -41,8 +44,15 @@
   below reports the id the server minted in memory and the `boots` counter it
   increments only in its constructor — if those are unchanged across a
   disconnect, nothing was evicted, and the page says so rather than implying
-  otherwise. Eviction is visible in the gap *between* turns; leave the socket
-  open and idle and watch `instance` change.
+  otherwise. Eviction is visible in the gap *between* turns; disconnect, wait,
+  and reconnect.
+
+  That verdict is taken **once per connection**, on the `attached` frame,
+  against the instance saved from the connection before it. An earlier version
+  took it on the `resumed` frame against the `attached` frame of the *same*
+  connection — which is the same instance by construction, so it always read
+  SAME and could never report an eviction. A line that cannot say "evicted" is
+  not evidence that nothing was evicted. See `compareInstance`.
 -->
 <style>
   :root {
@@ -225,28 +235,39 @@
 
   // ---- the resume cursor ---------------------------------------------------
   //
-  // Two fields, per thread, in localStorage: the highest `seq` this page has
-  // rendered, and the text it rendered. The cursor alone would resume correctly
-  // but reopen to an empty pane holding only the tail, which is not what "the
-  // full response is present" means. The text is the page's half of the
-  // byte-for-byte comparison.
+  // Three fields, per thread, in localStorage: the highest `seq` this page has
+  // rendered, the text it rendered, and the identity of the Durable Object
+  // instance the *previous* connection was talking to. The cursor alone would
+  // resume correctly but reopen to an empty pane holding only the tail, which is
+  // not what "the full response is present" means. The text is the page's half
+  // of the byte-for-byte comparison.
+  //
+  // `seenInstance` is the third because the question this page exists to answer
+  // across a closed tab — "was anything evicted while I was gone?" — cannot be
+  // answered from within one connection. See `compareInstance`. It is a
+  // server-minted uuid and a boot count, neither of them secret.
   //
   // The secret is deliberately not here. See the comment at the top.
 
   const key = () =>
     `sar:v1:${els.base.value.trim()}|${els.thread.value.trim()}`;
 
-  let state = { lastSeq: 0, text: "" };
+  const emptyState = () => ({ lastSeq: 0, text: "", seenInstance: null });
+
+  let state = emptyState();
 
   function loadState() {
     try {
       const raw = localStorage.getItem(key());
-      state = raw ? JSON.parse(raw) : { lastSeq: 0, text: "" };
+      state = raw ? JSON.parse(raw) : emptyState();
     } catch {
-      state = { lastSeq: 0, text: "" };
+      state = emptyState();
     }
     if (typeof state.lastSeq !== "number") state.lastSeq = 0;
     if (typeof state.text !== "string") state.text = "";
+    // Older saved states predate this field, and an absent one must read as
+    // "never seen" rather than as a comparison against undefined.
+    if (typeof state.seenInstance?.id !== "string") state.seenInstance = null;
     els.answer.textContent = state.text;
     showCursor();
   }
@@ -273,6 +294,45 @@
     els.instance.textContent =
       `id ${instance.id}  boots ${instance.boots}  age ${instance.ageMs}ms  ` +
       `sockets ${instance.sockets}${note}`;
+  }
+
+  /**
+   * Was this the same Durable Object instance as the one the PREVIOUS
+   * connection talked to?
+   *
+   * This is called exactly once per connection, from the `attached` handler,
+   * because it is a property of the connection and not of a frame. The earlier
+   * version compared the `resumed` frame against `els.instance.textContent` —
+   * which `attached` had overwritten milliseconds earlier, on the same
+   * connection, with the same instance. So it compared a value against itself,
+   * always said SAME, and its DIFFERENT branch was unreachable. A line that
+   * cannot say "evicted" is not evidence that nothing was evicted.
+   *
+   * The comparison therefore reads `state.seenInstance`, which is written at
+   * the END of this function and survives in localStorage — so it still works
+   * across a closed tab, which is the case the demo is actually about.
+   *
+   * Both halves are reported because they are independent and neither is
+   * derived from the other: `id` is minted in instance memory, so a successor
+   * cannot fake it; `boots` is a durable row incremented only in the Durable
+   * Object's constructor, so a successor can report it. `boots` is the
+   * load-bearing one.
+   */
+  function compareInstance(instance) {
+    if (!instance) return null;
+    const before = state.seenInstance;
+    state.seenInstance = { id: instance.id, boots: instance.boots };
+    saveState();
+
+    if (!before) return "first sighting of this instance on this page.";
+    if (before.id === instance.id) {
+      return `SAME instance as the last connection (boots still ${instance.boots}) — nothing was evicted in between.`;
+    }
+    return (
+      `DIFFERENT instance — ${before.id.slice(0, 8)} -> ${instance.id.slice(0, 8)}, ` +
+      `boots ${before.boots} -> ${instance.boots}. That object was constructed after the ` +
+      `last one went away, and the conversation outlived it.`
+    );
   }
 
   function status(text, cls = "") {
@@ -419,7 +479,12 @@
     evidence(`${ms}\t${event.seq ?? "-"}\t${event.type}\t-\t${els.answer.textContent.length}`);
 
     if (event.type === "attached") {
+      // The verdict is taken here, on the first frame of the connection that
+      // carries an instance, and against what was saved before this connection
+      // opened. Taking it on `resumed` instead is what made it always read SAME.
+      const verdict = compareInstance(event.instance);
       showInstance(event.instance, " — on attach");
+      if (verdict) line(`--- ${verdict}`);
       // The cursor this page already holds wins. `lastEventSeq` is only the
       // fallback for a page that has never seen this thread: resuming from 0
       // on a long thread would replay every turn it ever had.
@@ -432,17 +497,13 @@
     }
 
     if (event.type === "resumed") {
-      const before = els.instance.textContent;
+      // No instance verdict here: `attached` already took it, against the
+      // previous connection. These two frames are always the same instance as
+      // each other, so a comparison between them can only ever say SAME.
       showInstance(event.instance, " — on resume");
-      const same = before.startsWith(`id ${event.instance.id}`);
       line(
         `--- resumed: ${event.replaying} event(s) to replay, then live. ` +
-        `turnInFlight=${event.turnInFlight}. ` +
-        (before === "—"
-          ? "first sighting of this instance."
-          : same
-            ? "SAME instance as before — nothing was evicted."
-            : "DIFFERENT instance — this object was constructed after the last one went away."),
+        `turnInFlight=${event.turnInFlight}.`,
       );
       if (event.replaying > 0) els.answer.classList.add("streaming");
       if (!event.turnInFlight && event.replaying === 0) {
@@ -522,11 +583,11 @@
 
   els.forget.addEventListener("click", () => {
     localStorage.removeItem(key());
-    state = { lastSeq: 0, text: "" };
+    state = emptyState();
     els.answer.textContent = "";
     els.instance.textContent = "—";
     showCursor();
-    line("--- cursor and saved text dropped for this thread");
+    line("--- cursor, saved text and last-seen instance dropped for this thread");
   });
 
   els.prompt.addEventListener("keydown", (e) => {

@@ -180,3 +180,166 @@ that sentence had to come from somewhere.
   `docs/DECISIONS.md` entry `42` as owed.
 - **It did not re-measure anything.** Every figure in the README comes from
   entries `8`–`41`. The only new numbers are the demo's own timings above.
+
+---
+
+# feat-021 follow-up — the client's eviction verdict
+
+`docs/DECISIONS.md` entry `42` recorded this defect as found-and-not-fixed. It
+has since been fixed, because the reasoning in that entry — do not edit a
+shipped page to make a demo read better — does not extend to a line that makes a
+claim it cannot check.
+
+`public/client.html` computed its SAME/DIFFERENT instance verdict on the
+`resumed` frame, against a value the `attached` handler of the **same
+connection** had written milliseconds earlier. Two frames of one connection are
+the same instance by construction, so it compared a value against itself: always
+`SAME`, both other branches unreachable. Resume itself was never affected —
+feat-008's byte-for-byte proof stands untouched.
+
+The verdict is now taken once per connection, on `attached`, against the
+instance the *previous* connection saw (id and `boots`, saved per thread in
+`localStorage`). The shared secret is still never stored.
+
+`test/client-instance-verdict.test.ts` extracts the `<script>` block from the
+shipped HTML and runs it as-is against stubbed browser globals — the page has no
+build step and nothing to import, so the test drives the real source rather than
+a copy of its logic.
+
+## VERBATIM — the test against the PRE-FIX page, `git show HEAD:public/client.html`, exit 1
+
+```
+bun test v1.2.15 (df017990)
+
+test/client-instance-verdict.test.ts:
+146 | describe("client.html instance verdict", () => {
+147 |   test("a page that has never seen this thread says so, once", () => {
+148 |     const page = loadPage(new Map());
+149 |     page.onFrame(attached(FIRST, 1));
+150 |     page.onFrame(resumed(FIRST, 1));
+151 |     expect(verdicts(page)).toEqual([
+                                 ^
+error: expect(received).toEqual(expected)
+
+  [
++   "--- resumed: 0 event(s) to replay, then live. turnInFlight=false. SAME instance as before — nothing was evicted."
+-   "--- first sighting of this instance on this page."
+  ]
+
+- Expected  - 1
++ Received  + 1
+
+      at <anonymous> (/Users/njf86h/cv_projects/serverless-agent-runtime/test/client-instance-verdict.test.ts:151:28)
+(fail) client.html instance verdict > a page that has never seen this thread says so, once [2.81ms]
+164 |     second.onFrame(attached(FIRST, 1));
+165 |     second.onFrame(resumed(FIRST, 1));
+166 | 
+167 |     const said = verdicts(second);
+168 |     expect(said).toHaveLength(1);
+169 |     expect(said[0]).toContain("SAME instance as the last connection");
+                          ^
+error: expect(received).toContain(expected)
+
+Expected to contain: "SAME instance as the last connection"
+Received: "--- resumed: 0 event(s) to replay, then live. turnInFlight=false. SAME instance as before — nothing was evicted."
+
+      at <anonymous> (/Users/njf86h/cv_projects/serverless-agent-runtime/test/client-instance-verdict.test.ts:169:21)
+(fail) client.html instance verdict > reconnecting to the same instance reports SAME, and quotes boots [0.21ms]
+181 |     second.onFrame(attached(SUCCESSOR, 2));
+182 |     second.onFrame(resumed(SUCCESSOR, 2));
+183 | 
+184 |     const said = verdicts(second);
+185 |     expect(said).toHaveLength(1);
+186 |     expect(said[0]).toContain("DIFFERENT instance");
+                          ^
+error: expect(received).toContain(expected)
+
+Expected to contain: "DIFFERENT instance"
+Received: "--- resumed: 0 event(s) to replay, then live. turnInFlight=false. SAME instance as before — nothing was evicted."
+
+      at <anonymous> (/Users/njf86h/cv_projects/serverless-agent-runtime/test/client-instance-verdict.test.ts:186:21)
+(fail) client.html instance verdict > reconnecting to a successor reports DIFFERENT — the branch that was unreachable [0.21ms]
+195 |     const first = loadPage(store);
+196 |     first.onFrame(attached(FIRST, 1));
+197 | 
+198 |     const second = loadPage(store);
+199 |     second.onFrame(attached(SUCCESSOR, 2));
+200 |     expect(verdicts(second)).toHaveLength(1);
+                                   ^
+error: expect(received).toHaveLength(expected)
+
+Expected length: 1
+Received length: 0
+
+      at <anonymous> (/Users/njf86h/cv_projects/serverless-agent-runtime/test/client-instance-verdict.test.ts:200:30)
+(fail) client.html instance verdict > the verdict is taken once per connection, on attached and not on resumed [0.11ms]
+222 |     page.onFrame(attached(FIRST, 1));
+223 |     page.onFrame(resumed(FIRST, 1));
+224 |     page.onFrame(attached(SUCCESSOR, 2));
+225 | 
+226 |     const said = verdicts(page);
+227 |     expect(said).toHaveLength(2);
+                       ^
+error: expect(received).toHaveLength(expected)
+
+Expected length: 2
+Received length: 1
+
+      at <anonymous> (/Users/njf86h/cv_projects/serverless-agent-runtime/test/client-instance-verdict.test.ts:227:18)
+(fail) client.html instance verdict > an eviction between two connections of ONE page load is still reported
+236 |     const store = new Map<string, string>([
+237 |       ["sar:v1:wss://example.invalid|verdict-test", JSON.stringify({ lastSeq: 7, text: "old" })],
+238 |     ]);
+239 |     const page = loadPage(store);
+240 |     page.onFrame(attached(FIRST, 1));
+241 |     expect(verdicts(page)).toEqual([
+                                 ^
+error: expect(received).toEqual(expected)
+
++ []
+- [
+-   "--- first sighting of this instance on this page."
+- ]
+
+- Expected  - 3
++ Received  + 1
+
+      at <anonymous> (/Users/njf86h/cv_projects/serverless-agent-runtime/test/client-instance-verdict.test.ts:241:28)
+(fail) client.html instance verdict > a saved state written before this field existed reads as never-seen [0.24ms]
+
+ 0 pass
+ 6 fail
+ 8 expect() calls
+Ran 6 tests across 1 files. [23.00ms]
+```
+
+The third failure is the whole defect in one line: the instance genuinely
+changed (`1311a7e6` → `24dd046a`, boots 1 → 2) and the page called it `SAME`.
+
+## VERBATIM — the same test against the fixed page, exit 0
+
+```
+bun test v1.2.15 (df017990)
+
+test/client-instance-verdict.test.ts:
+(pass) client.html instance verdict > a page that has never seen this thread says so, once [1.70ms]
+(pass) client.html instance verdict > reconnecting to the same instance reports SAME, and quotes boots [0.30ms]
+(pass) client.html instance verdict > reconnecting to a successor reports DIFFERENT — the branch that was unreachable [0.12ms]
+(pass) client.html instance verdict > the verdict is taken once per connection, on attached and not on resumed [0.14ms]
+(pass) client.html instance verdict > an eviction between two connections of ONE page load is still reported [0.06ms]
+(pass) client.html instance verdict > a saved state written before this field existed reads as never-seen [0.06ms]
+
+ 6 pass
+ 0 fail
+ 18 expect() calls
+Ran 6 tests across 1 files. [19.00ms]
+```
+
+Six scenarios: first sighting; reconnect to the same instance; reconnect to a
+successor (the branch that was unreachable); exactly one verdict per connection,
+taken on `attached` and not `resumed`; an eviction across a disconnect within
+one page load; and a saved state written before the field existed reading as
+never-seen rather than being compared against `undefined`.
+
+`docs/DEMO.md` was simplified in the same change: it no longer tells the
+recorder to ignore the page's line and compare two uuids by eye.

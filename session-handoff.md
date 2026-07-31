@@ -103,17 +103,14 @@ for the next feature; there isn't one. What is left:
    is exactly why feat-021 wrote the script and stopped.
 2. **Publish.** Nothing has ever been pushed and CI has never executed. That is
    the repository owner's call.
-3. **One owed fix,** recorded in `docs/DECISIONS.md` entry `42`:
-   `public/client.html`'s `SAME instance as before — nothing was evicted` line
-   compares the `resumed` frame against the `attached` frame of the **same**
-   connection, so it always reads `SAME` and its `DIFFERENT` branch is
-   unreachable. Resume itself is correct and proved byte-for-byte in
-   `docs/evidence/feat-008.md` — this is the page's *reporting*, not the
-   mechanism. The fix is to hold the last instance id seen on a *previous*
-   connection and compare against that. feat-021 did not make it: editing a
-   shipped feature's page so a demo reads better is the shape of change the
-   invariants exist to stop. Until it lands, `docs/DEMO.md` tells the recorder
-   to read `instance=<uuid>` and `boots=<n>` off the `attached` line by eye.
+3. ~~One owed fix in `public/client.html`.~~ **Done** — `docs/DECISIONS.md`
+   entry `43`. The eviction verdict used to compare the `resumed` frame against
+   the `attached` frame of the **same** connection, so it always read `SAME` and
+   its `DIFFERENT` branch was unreachable. It now compares against the id and
+   `boots` of the instance the *previous* connection saw, saved per thread in
+   `localStorage`. `test/client-instance-verdict.test.ts` drives the page's real
+   source and was watched to fail 6/6 against the pre-fix page. Resume itself
+   was never affected — `docs/evidence/feat-008.md` stands.
 
 ## What feat-021 fixed in place, and must not be undone
 
@@ -139,6 +136,12 @@ for the next feature; there isn't one. What is left:
   an `http(s)` url.
 - **The single portfolio line stays and history stays intact.** Rewriting the
   commit history would invalidate the SHAs `docs/DECISIONS.md` cites.
+- **The client's eviction verdict is taken once per connection, on `attached`,
+  against the instance the PREVIOUS connection saw.** Moving it to `resumed`, or
+  comparing against `els.instance.textContent`, recreates the defect entry `43`
+  fixed: two frames of one connection are the same instance by construction, so
+  the comparison can only say `SAME`. `test/client-instance-verdict.test.ts`
+  will catch it.
 
 ## What feat-020 fixed in place, and must not be undone
 
@@ -410,9 +413,8 @@ and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 
 - **The demo recording is human-only work.** feat-021 delivered the script
   (`docs/DEMO.md`) and deliberately stopped; nobody has recorded it yet.
-- **`public/client.html`'s SAME/DIFFERENT instance line always reads `SAME`** —
-  it compares within one connection. Do not narrate it on camera. The one-line
-  fix is in `docs/DECISIONS.md` entry `42`; resume itself is unaffected.
+- ~~`public/client.html`'s SAME/DIFFERENT instance line always reads `SAME`.~~
+  **Fixed** — entry `43`, tested in both directions.
 - **Untested and stated as untested:** fan-out under hibernation, a large replay,
   concurrent writers on one path.
 

@@ -39,7 +39,7 @@ there so shot 3 means something.
 curl -s https://serverless-agent-runtime.saarthak-yadav.workers.dev/health
 ```
 
-`./init.sh` must exit 0 — typecheck, lint, 442 tests, the tracker, the decisions
+`./init.sh` must exit 0 — typecheck, lint, 448 tests, the tracker, the decisions
 index and the README-figures check, in **1.7 s** wall clock.
 
 `/health` must return `"ok": true` and a `version`. **If the version is not
@@ -174,11 +174,8 @@ count lines.
 
 ### 3c. Close the tab (~5 s) — the shot
 
-**First, read the instance id off the screen and keep it.** The frame log's
-`attached` line carries `instance=<uuid> boots=<n>`, and the `instance` field
-above it shows the same. You are going to compare both halves of that against
-what appears after the reopen; that comparison is the shot's evidence and it is
-yours to make, not the page's (see the note in 3d).
+**Note the `boots` count on the `attached` line** — the page will compare it
+for you after the reopen, and it is the number the claim rests on.
 
 Once **five or six lines of the answer have rendered**, and while the cursor is
 still blinking: **⌘W. Close the whole tab.**
@@ -209,21 +206,17 @@ is the point (see `public/client.html`'s header comment). Same thread,
    nothing was attached.
 4. The answer **fills in the gap and then keeps streaming live**, to the end.
 
-**Point at the new `attached` line and compare it with the id you kept in 3c:**
-same `instance=<uuid>`, same `boots=<n>`. `boots` is the load-bearing one — it
-is a durable row the Durable Object increments **only in its constructor**, so
-an unchanged `boots` means no object was constructed while the tab was gone.
-The id lives only in instance memory, so a successor cannot fake it. Neither is
-derived from the other.
+**Point at the verdict the page prints on the `attached` line:**
 
-> ⚠️ **Do not narrate the page's own "SAME instance as before" sentence.** It is
-> printed on the `resumed` frame and compares that frame against the `attached`
-> frame of the *same* connection, which arrived milliseconds earlier — so it
-> reads `SAME` on every connection whether or not anything was evicted in
-> between. It is not the cross-disconnect signal. The `instance` / `boots` pair
-> you read yourself is. (Known defect in `public/client.html`, recorded in
-> `docs/DECISIONS.md`; feat-021 did not change a shipped feature's page to fix
-> it.)
+> `--- SAME instance as the last connection (boots still 1) — nothing was
+> evicted in between.`
+
+The page saved the previous connection's instance id and `boots` count before
+the tab closed, and this line is the comparison against them. `boots` is the
+load-bearing half — a durable row the Durable Object increments **only in its
+constructor**, so an unchanged `boots` means no object was constructed while the
+tab was gone. The id lives only in instance memory, so a successor cannot fake
+it. Neither is derived from the other.
 
 **Say this out loud, because it is the honest half of the shot:** while a turn
 is streaming, the turn's own awaited promise pins the Durable Object in memory.
@@ -257,14 +250,18 @@ Still on `demo-live`, with the turn finished:
    twice; Cloudflare promises no such number).
 3. Click **connect**.
 
-**What to point at:** the new `attached` line shows a **different**
-`instance=<uuid>` with `boots` **one higher** than the value you read in 3c —
-and the full answer is still there, restored from the Durable Object's SQLite.
+**What to point at:** the same verdict line, now reading the other way —
 
-Again, read those two fields yourself; the page's SAME/DIFFERENT sentence is the
-within-connection comparison described in 3d and will still say `SAME` here.
-If `boots` has *not* risen, the object was still resident — say so and wait
-longer, rather than describing what you wanted to happen.
+> `--- DIFFERENT instance — 1311a7e6 -> 24dd046a, boots 1 -> 2. That object was
+> constructed after the last one went away, and the conversation outlived it.`
+
+— and the full answer still on screen, restored from the Durable Object's
+SQLite.
+
+If it still says `SAME`, the object was **not** evicted: say so and wait longer,
+rather than describing what you wanted to happen. The page reports what
+happened, and both directions are covered by
+`test/client-instance-verdict.test.ts`.
 
 **The precise claim, said out loud:** the object that served the first half of
 this thread no longer exists, and the conversation does. What this shot shows is
@@ -341,7 +338,7 @@ Four sentences that are wrong, and the ones to use instead:
 
 | do not say | say |
 |---|---|
-| "it survived hibernation" (shot 3) | "it resumed across a dropped connection; nothing was evicted, and the page says so" |
+| "it survived hibernation" (shot 3) | "it resumed across a dropped connection; nothing was evicted, and the page checked that rather than assuming it" |
 | "the sandbox is secure" (shot 5) | "no credential was reachable by these nine attacks against this deployment" |
 | "the two arms are equivalent" (shot 6) | "no difference was measurable at this n, inside a 4-task noise band" |
 | "isolates start in 17 ms" as a platform fact | "17 ms median on a warm object, one account, one region, one client location" |
