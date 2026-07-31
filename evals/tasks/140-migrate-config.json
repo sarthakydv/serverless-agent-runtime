@@ -1,0 +1,65 @@
+{
+  "id": "migrate-config",
+  "title": "move two settings across three files",
+  "note": "A multi-file edit where the three files are in three formats and each needs a different kind of change: two lines removed, two keys added as JSON numbers, one line appended. app.env is checked with file_equals because its expected content is unambiguous; app.json is checked with patterns because its whitespace is not.",
+  "prompt": "Move two settings out of /conf/app.env and into /conf/app.json.\n\nRemove the `SAMPLE_RATE_HZ` and `RETENTION_DAYS` lines from /conf/app.env, leaving its other three lines exactly as they are and in their original order.\n\nAdd both to /conf/app.json inside the existing `settings` object, keeping the same key names and writing their values as JSON numbers rather than strings. Leave the rest of that file's data alone and keep it valid JSON.\n\nFinally, append to /conf/notes.md exactly one new line reading `- moved SAMPLE_RATE_HZ and RETENTION_DAYS to app.json`.",
+  "seed": [
+    {
+      "path": "/conf/app.env",
+      "text": "APP_NAME=tidewatch\nLOG_LEVEL=info\nSAMPLE_RATE_HZ=4\nRETENTION_DAYS=30\nREGION=eu-west\n"
+    },
+    {
+      "path": "/conf/app.json",
+      "text": "{\n  \"name\": \"tidewatch\",\n  \"settings\": {}\n}\n"
+    },
+    {
+      "path": "/conf/notes.md",
+      "text": "# Config notes\n\n- app.env holds process environment only.\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_equals",
+      "path": "/conf/app.env",
+      "text": "APP_NAME=tidewatch\nLOG_LEVEL=info\nREGION=eu-west\n",
+      "label": "/conf/app.env keeps its other three lines and loses exactly the two that moved"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/conf/app.json",
+      "pattern": "\"SAMPLE_RATE_HZ\"\\s*:\\s*4\\b",
+      "label": "app.json carries SAMPLE_RATE_HZ as the number 4"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/conf/app.json",
+      "pattern": "\"RETENTION_DAYS\"\\s*:\\s*30\\b",
+      "label": "app.json carries RETENTION_DAYS as the number 30"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/conf/app.json",
+      "pattern": "\"name\"\\s*:\\s*\"tidewatch\"",
+      "label": "app.json kept the data it already had"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/conf/notes.md",
+      "pattern": "^- moved SAMPLE_RATE_HZ and RETENTION_DAYS to app\\.json$",
+      "flags": "m",
+      "label": "notes.md records the move, verbatim"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/conf/notes.md",
+      "pattern": "^- app\\.env holds process environment only\\.$",
+      "flags": "m",
+      "label": "notes.md kept the line it already had"
+    },
+    {
+      "assert": "file_count",
+      "equals": 3,
+      "label": "no file was created or deleted"
+    }
+  ]
+}

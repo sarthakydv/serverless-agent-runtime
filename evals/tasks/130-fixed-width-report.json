@@ -1,0 +1,31 @@
+{
+  "id": "fixed-width-report",
+  "title": "a byte-exact fixed-width report",
+  "note": "Formatting held to the byte. Three values are tied, so the tie-break rule decides the order, and every line is exactly 20 characters plus a newline. file_bytes pins the total so a report that looks right but pads with tabs cannot pass. Ground truth 252 bytes.",
+  "prompt": "/tab/values.txt has one entry per line, a name then a single space then a whole number. Write /tab/report.txt with one line per entry, ordered by the number from largest to smallest, and where two entries have the same number, by name in ascending alphabetical order. Each line must be the name followed by enough spaces to make the name and its padding exactly 12 characters, then the number right-aligned in a field of exactly 8 characters padded on the left with spaces — so every line is exactly 20 characters before its newline. Use spaces, never tabs. End every line, including the last, with a newline, and put nothing else in the file.",
+  "seed": [
+    {
+      "path": "/tab/values.txt",
+      "text": "alder 412\nbirch 87\ncedar 9310\ndogwood 87\nelm 1204\nfir 55\ngorse 762\nhazel 1204\nivy 6\njuniper 33\nkelp 9310\nlarch 240\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_exists",
+      "path": "/tab/report.txt"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/tab/report.txt",
+      "text": "cedar           9310\nkelp            9310\nelm             1204\nhazel           1204\ngorse            762\nalder            412\nlarch            240\nbirch             87\ndogwood           87\nfir               55\njuniper           33\nivy                6\n",
+      "label": "/tab/report.txt is exactly the required 12+8 layout, in the required order"
+    },
+    {
+      "assert": "file_bytes",
+      "path": "/tab/report.txt",
+      "atLeast": 252,
+      "atMost": 252,
+      "label": "/tab/report.txt is exactly 252 bytes"
+    }
+  ]
+}

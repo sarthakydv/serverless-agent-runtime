@@ -1,0 +1,29 @@
+{
+  "id": "running-checksum",
+  "title": "an order-dependent checksum over 45 rows",
+  "note": "T4.2's computation task, in the form that cannot be estimated: the fold is order-dependent and modular, so a right-looking answer arrived at any way other than by computing it is astronomically unlikely. Ground truth 442966, computed from the seed here before any run.",
+  "prompt": "/data/parts.csv has a header row and then 45 rows of `sku,qty,unit_price_cents`. Compute a checksum over the rows in the order they appear in the file. Start with h = 0. For each row, in order, set h = (h * 31 + qty * unit_price_cents) mod 1000003. Write the final value of h to /data/checksum.txt as a bare decimal integer with no other characters. Then reply with that integer.",
+  "seed": [
+    {
+      "path": "/data/parts.csv",
+      "text": "sku,qty,unit_price_cents\nSKU-1000,3,5850\nSKU-1001,20,543\nSKU-1002,5,899\nSKU-1003,39,6375\nSKU-1004,3,2235\nSKU-1005,12,8879\nSKU-1006,25,8981\nSKU-1007,27,2911\nSKU-1008,9,9205\nSKU-1009,1,2705\nSKU-1010,10,307\nSKU-1011,35,725\nSKU-1012,3,6383\nSKU-1013,17,3051\nSKU-1014,27,2931\nSKU-1015,22,8038\nSKU-1016,22,939\nSKU-1017,1,6968\nSKU-1018,38,6219\nSKU-1019,23,8084\nSKU-1020,2,1265\nSKU-1021,32,8115\nSKU-1022,9,9655\nSKU-1023,13,7448\nSKU-1024,22,6240\nSKU-1025,7,8006\nSKU-1026,21,7430\nSKU-1027,26,5224\nSKU-1028,14,110\nSKU-1029,12,7919\nSKU-1030,8,8566\nSKU-1031,4,2699\nSKU-1032,27,2845\nSKU-1033,31,1439\nSKU-1034,3,2801\nSKU-1035,15,3683\nSKU-1036,7,6417\nSKU-1037,21,7516\nSKU-1038,29,1916\nSKU-1039,11,5490\nSKU-1040,3,6454\nSKU-1041,5,4403\nSKU-1042,8,6863\nSKU-1043,34,515\nSKU-1044,13,9589\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_exists",
+      "path": "/data/checksum.txt"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/data/checksum.txt",
+      "pattern": "^\\s*442966\\s*$",
+      "label": "/data/checksum.txt holds exactly 442966"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "\\b442966\\b",
+      "label": "the answer states 442966"
+    }
+  ]
+}

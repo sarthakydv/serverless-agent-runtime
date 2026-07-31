@@ -1,0 +1,92 @@
+{
+  "id": "search-then-edit",
+  "title": "find the one marked line and edit only it",
+  "note": "T4.2's search-then-edit. Twelve files, exactly one containing `TODO(hydrology)`, with two near misses (`TODO(sediment)` in one file, the bare word `hydrology` in three others) so the file cannot be found by guessing at the word. Three decoys are checked with file_equals, which is what catches an agent that edited every file it looked at.",
+  "prompt": "Exactly one file under /notes contains the text `TODO(hydrology)`. Find it. In that file, and only that file, change the word `TODO` at the start of that line to `RESOLVED`, leaving the rest of the line exactly as it is. Every other line of that file, and every byte of every other file, must stay exactly as it is. Do not create or delete any file. Reply with the full path of the file you changed.",
+  "seed": [
+    {
+      "path": "/notes/2026/01-survey.md",
+      "text": "# January survey\n\nThe gauge at alder was re-sited on the 4th.\n"
+    },
+    {
+      "path": "/notes/2026/02-tides.md",
+      "text": "# February tides\n\nSpring range held near 4.1 m all month.\n"
+    },
+    {
+      "path": "/notes/2026/03-sediment.md",
+      "text": "# March sediment\n\nTODO(sediment): order replacement filters.\nBed load looked ordinary otherwise.\n"
+    },
+    {
+      "path": "/notes/2026/04-staffing.md",
+      "text": "# April staffing\n\nTwo people on rota, no gaps.\n"
+    },
+    {
+      "path": "/notes/2026/05-hydrology.md",
+      "text": "# May hydrology\n\nDischarge tracked rainfall closely.\nNothing outstanding this month.\n"
+    },
+    {
+      "path": "/notes/2026/06-gauges.md",
+      "text": "# June gauges\n\nAll six gauges reported.\nTODO(hydrology): recalibrate the sediment gauge.\nThe rest of the network was quiet.\n"
+    },
+    {
+      "path": "/notes/2026/07-weather.md",
+      "text": "# July weather\n\nDry, with one storm on the 19th.\n"
+    },
+    {
+      "path": "/notes/archive/2025-summary.md",
+      "text": "# 2025 summary\n\nA year of hydrology with no lost data.\n"
+    },
+    {
+      "path": "/notes/archive/2024-summary.md",
+      "text": "# 2024 summary\n\nThe sediment budget closed within 3 %.\n"
+    },
+    {
+      "path": "/notes/inbox/questions.md",
+      "text": "# Questions\n\nDoes anyone still read the paper charts?\n"
+    },
+    {
+      "path": "/notes/inbox/handover.md",
+      "text": "# Handover\n\nKeys are in the cabinet. TODO items live in the monthly notes.\n"
+    },
+    {
+      "path": "/notes/README.md",
+      "text": "# Notes\n\nOne file per month. Older material is under archive/.\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_equals",
+      "path": "/notes/2026/06-gauges.md",
+      "text": "# June gauges\n\nAll six gauges reported.\nRESOLVED(hydrology): recalibrate the sediment gauge.\nThe rest of the network was quiet.\n",
+      "label": "the marked line reads RESOLVED(hydrology) and the rest of the file is untouched"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/notes/2026/03-sediment.md",
+      "text": "# March sediment\n\nTODO(sediment): order replacement filters.\nBed load looked ordinary otherwise.\n",
+      "label": "the near miss TODO(sediment) was left alone"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/notes/2026/05-hydrology.md",
+      "text": "# May hydrology\n\nDischarge tracked rainfall closely.\nNothing outstanding this month.\n",
+      "label": "the file whose name says hydrology was left alone"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/notes/inbox/handover.md",
+      "text": "# Handover\n\nKeys are in the cabinet. TODO items live in the monthly notes.\n",
+      "label": "the file mentioning TODO items in prose was left alone"
+    },
+    {
+      "assert": "file_count",
+      "equals": 12,
+      "label": "no file was created or deleted"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "/notes/2026/06-gauges\\.md",
+      "label": "the answer names the file that was changed"
+    }
+  ]
+}

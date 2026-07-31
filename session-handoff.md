@@ -10,14 +10,15 @@ A coding agent that runs entirely in a Cloudflare Durable Object — no VM, no
 container — with a SQLite+R2 filesystem and model-written JS in per-request
 isolates instead of bash.
 
-**M0 through M3 are complete; M4 has begun.** feat-001 → feat-017 are `done`.
+**M0 through M3 are complete; M4 has begun.** feat-001 → feat-018 are `done`.
 The agent loop runs in the DO, the conversation persists in its SQLite and
 survives both a restart and a real eviction, the filesystem routes inline or to
 R2 on a measured threshold, glob and grep are hand-written, seven file tools plus
 `run_js` are exposed to the model, the sandbox reaches the host only through
 `ctx.fs` / `ctx.http` / `ctx.log` with the tenant id bound at DO construction,
 and every execution is bounded in CPU, in wall clock and in output size.
-`bun run evals` measures all of it against the deployed Worker.
+`bun run evals` measures all of it against the deployed Worker, over a
+fifteen-task suite that discriminates.
 
 **Branch:** `main`, committed. **Nothing is `in-progress`.**
 
@@ -42,7 +43,8 @@ and every execution is bounded in CPU, in wall clock and in output size.
 | feat-015 Capability stubs + tenant binding | **done** | `docs/evidence/feat-015.md` |
 | feat-016 Execution limits | **done** | `docs/evidence/feat-016.md` |
 | feat-017 Eval harness | **done** | `docs/evidence/feat-017.md` |
-| **feat-018 Eval task suite** | **next** | — |
+| feat-018 Eval task suite | **done** | `docs/evidence/feat-018.md` |
+| **feat-019 The comparison (T4.3)** ⭐ | **next** | — |
 
 ## Startup
 
@@ -73,18 +75,56 @@ fail before being restored — feat-016's new gates included.
 - **`.github/workflows/ci.yml` exists and has never run** — nothing is pushed.
 - **Everything the harness needs is inside this repo.** Do not reach outside it.
 
-## Recommended next step — feat-018 (the ~15-task suite)
+## Recommended next step — feat-019 (T4.3, the comparison) ⭐
 
-feat-017 built the instrument; feat-018 fills it. `evals/tasks/` holds **three**
-samples today. T4.2 wants ~15 covering file creation, multi-file edit,
-search-then-edit, computation, R2-sized data, and recovery from the agent's own
-error. **Its acceptance is that the suite discriminates** — not everything
-passes, not everything fails. A suite where everything passes measures nothing.
+The instrument and the tasks both exist. feat-019 runs the same fifteen tasks
+under **two arms** — A, the curated tool surface; B, `run_js` alone with a raw fs
+API — across three model tiers at k=3, and reports the real numbers whether or
+not they support the hypothesis. **Arm B does not exist yet**; building it is the
+first half of the feature. `SuiteResult.arm` is already `"tools"` and needs the
+second value.
 
-Read `evals/types.ts` before writing a task. The eleven assertion types are
+Four things it must not rediscover the hard way:
+
+- **`glm-4.5-air` does not pin.** z.ai serves `glm-4.7` for it silently, without
+  an error, while listing the id in its own `/models` (feat-017). **T4.3's model
+  list is wrong as written.** `glm-4.5` pins and is the natural replacement, but
+  that choice is feat-019's to take and record.
+- **The sweep costs more than the old estimate.** feat-018 measured **11 744
+  tokens and 22.2 s per run** on the real tasks, against feat-017's 6 533 and
+  7.8 s on three light samples. 270 runs ≈ **3.2 M tokens and ~100 minutes**, of
+  which ~33 minutes is the `glm-4.7` tier alone — published concurrency 1, so
+  strictly sequential.
+- **Three of the suite's four discriminating tasks fail on one thing**, a dropped
+  trailing newline (`split-manifest`, `prune-and-index`, `recover-broken-input`).
+  "Arm A scored 12/15" is not twelve independent competences. `docs/evidence/feat-018.md` §6.
+- **Count `turn-failed` separately from wrong answers.** One `bulk-series` run
+  died at 127 169 ms with `error: Network connection lost.`, 0 tokens. It costs
+  the task a point and the run still exits 0, correctly — only `harness-failed`
+  invalidates a measurement.
+
+Read `evals/types.ts` before touching a task. The eleven assertion types are
 documented there; an unknown `assert` is a **load error**, not an ignored line,
 because a checker that silently asserts less than its author wrote presents as a
 task that always passes.
+
+## What feat-018 fixed in place, and must not be undone
+
+- **No eval task names a tool or a model**, in its prompt or its checker — each
+  runs under both arms and arm B has one tool. `tool_used` and
+  `tool_error_then_success` both take a tool name and are unused; `no_tool_errors`
+  was removed from feat-017's two samples because only arm A's file tools throw
+  (a `run_js` failure is `ok: false` and never sets `isError`), so it could only
+  subtract points from arm A. `no_truncated_results` survives on `bulk-series`
+  alone. `test/eval-tasks.test.ts` enforces all of this; each gate was broken and
+  watched to fail.
+- **T4.2's recovery task is settled from the end state**, because
+  `tool_error_then_success` names a tool *and* would not fire in arm B anyway.
+  `100-recover-broken-input` breaks the obvious first attempt three ways instead.
+- **Every ground truth is recomputed from the committed seed** by that test,
+  which also proves no scored task passes on a thread the agent never touched.
+- **The failing tasks stay failing**, and `070-split-manifest`'s prompt ambiguity
+  was deliberately left in. `docs/evidence/feat-018.md` §6 has the reasoning.
 
 ## What feat-017 measured, and the one thing it invalidated
 
@@ -189,6 +229,11 @@ exit 0.
 18. **`bun run evals` refuses `localhost` outright.** An eval run is nothing but
     evidence, and this repo measured the same SSE stream at 15 483 B locally
     against 201 B deployed.
+19. **Write the checker, commit it, then run it.** A task that fails is a result,
+    not a bug. Three of feat-018's fifteen fail on a dropped trailing newline and
+    are kept exactly as written. Every edit made after seeing a failure runs in
+    the same direction, and a suite tuned until the agent looks good is not an
+    instrument — it is the thing feat-019's headline would be resting on.
 
 ## Traps carried forward
 
@@ -280,7 +325,8 @@ and is preserved in `docs/probes/feat-009-ceiling-probe.md`.
 GLM (15 tasks × 2 arms × 3 tiers × k=3 — feat-017 settled that k, not 1, is the
 unit) do not gate anything — the z.ai coding plan is generous, so do not scope work
 down to save tokens. Keep **recording** spend anyway: tokens per task are an eval
-result, not an accounting line, and feat-017's runner is where it lands. feat-017's
-runner is where it lands, and its own 9 runs cost 58 794 tokens. No dollar figure
-— the coding plan publishes no per-token rates, and a zero would read as a
-measured zero.
+result, not an accounting line, and feat-017's runner is where it lands.
+**feat-018 measured the real figure on the real tasks: 11 744 tokens and 22.2 s
+per run, so ~3.2 M tokens and ~100 minutes per sweep** — 1.8× the estimate taken
+from feat-017's three light samples. No dollar figure — the coding plan publishes
+no per-token rates, and a zero would read as a measured zero.

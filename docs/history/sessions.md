@@ -2317,3 +2317,112 @@ The task suite is feat-018 — three samples here, enough to prove the table pri
 and the checker discriminates. The `run_js`-only arm is feat-019's;
 `SuiteResult.arm` records `"tools"` on every run taken now so results predating
 the second arm are not ambiguous once it exists.
+
+---
+
+# Session 18 — feat-018, the fifteen-task suite
+
+feat-017 built the instrument. This session filled it: twelve new tasks alongside
+feat-017's three samples, fourteen scored and one negative control, covering all
+six categories T4.2 names. `bun run evals --k 3 --detail` over the whole suite is
+in `docs/evidence/feat-018.md`, verbatim; the decisions are in `docs/DECISIONS.md`.
+
+**The result: 9 pass · 2 fail · 2 flaky · 1 xfail, exit 0.** T4.2's acceptance is
+that the suite *discriminates*, and it does.
+
+## The order of work was the feature
+
+Write every checker, commit it, then run. Not: try things and keep the ones that
+pass. So the twelve tasks were authored from their ground truth outwards — a
+throwaway generator produced the seed data and derived every expected value from
+it, and `test/eval-tasks.test.ts` then recomputes each of those values from the
+*committed* seed, independently. The generator is scaffolding and is not
+committed; the test is the artifact, because it is the thing that fails if a
+constant is later edited to match a run.
+
+Three gates were built into that test and each was broken on purpose and watched
+to fail before being restored:
+
+- editing `090`'s checksum by one → the fold recomputation fails;
+- reducing `140`'s checker to an assertion its own seed already satisfies → both
+  the recomputation and the "no scored task passes on an untouched thread" gate
+  fail;
+- adding `tool_used` to `050` → the arm-portability gate fails.
+
+## What arm B did to the checkers, before arm B exists
+
+Every task runs under both of feat-019's arms, and arm B has one tool. That ruled
+out more than it first appeared to:
+
+- `tool_used` and `tool_error_then_success` both take a tool name — unusable.
+- `no_tool_errors` is worse than unusable, it is *biased*: only arm A's file tools
+  throw, because feat-014 decided deliberately that a sandbox error is a result
+  (`ok: false`) rather than a thrown tool failure. So it can only ever subtract
+  points from arm A. It was removed from feat-017's two samples for that reason,
+  before this suite was run.
+- `no_truncated_results` was kept on exactly one task — `bulk-series`, built out
+  of a file that exceeds every cap — and a test asserts it appears nowhere else.
+
+The awkward consequence is T4.2's recovery task. `tool_error_then_success` is the
+assertion that exists for it and cannot be used: it names a tool, and a `run_js`
+failure never sets `isError` anyway, so it would not fire in arm B even if the
+name were neutral. `100-recover-broken-input` therefore makes the *input* break
+the obvious first attempt three separate ways — a `//` comment, a trailing comma,
+and a capacity written `1_200` — and settles the outcome from the end state.
+
+## Three tasks, one byte
+
+Three of the four non-perfect tasks failed on the same thing: a dropped final
+newline. `split-manifest` 0/3, `prune-and-index` 0/3, `recover-broken-input` 1/3
+— and in the last of those the *recovery worked every time*, the total was right
+on all three runs, and two runs lost the task on the newline alone. Confirmed by
+reading the bytes back out of the surviving eval threads rather than by
+re-running anything: 45, 135 and 232 bytes, each byte-correct up to a missing
+`\n`.
+
+Nothing was relaxed. The two 0/3 tasks are committed exactly as written.
+
+The uncomfortable part is `070-split-manifest`: its prompt only *implies* the
+trailing newline ("the body lines exactly as they appear") where `080`'s *states*
+it. That asymmetry is a defect in the prompt-writing, and it was noticed only
+after the run. It has been left alone, because an edit made after watching a task
+fail only ever runs in one direction, and because two facts make leaving it
+defensible rather than merely obedient: the explicit version failed 0/3 as well,
+so the ambiguity is not what the score is measuring, and it is symmetric across
+both arms, so it shifts them by the same constant.
+
+What *is* worth carrying forward is that the suite has less resolution than
+fifteen independent tasks look like they have. Three of its four discriminating
+tasks are one measurement taken three times.
+
+## Two things measured on the way
+
+**A >1 MiB file round-trips through the eval routes.** Proved before a token was
+spent, because a failure there would have come back `harness-failed` and
+invalidated the whole run rather than failing one task. 1 064 663 bytes seeded,
+`storage: "r2"`, read back byte-identical. That is what turns
+`110-bulk-series`'s `file_bytes atLeast 1048577` into a statement about where the
+file lives.
+
+**The sweep estimate was low by 1.8×.** feat-017 extrapolated from three light
+samples: 6 533 tokens and 7.8 s per run. The real tasks measured 11 744 tokens
+and 22.2 s. feat-019's 270 runs are therefore about 3.2 M tokens and ~100
+minutes, ~33 of them on the `glm-4.7` tier alone. It does not gate anything —
+the point of measuring it here is that the sweep's cost is decided by the tasks,
+and the tasks were decided in this session.
+
+## One run died on the wire
+
+`bulk-series` run 2 ended `error: Network connection lost.` at 127 169 ms with 0
+tokens, and the run still exited 0 — correctly, because only `harness-failed`
+invalidates a measurement and this was a `turn-failed`. It still costs the task a
+point, though, which conflates a dropped socket with a wrong answer. The same
+task passed twice, at 94 776 ms and 10 544 ms: a nine-fold spread on identical
+work. feat-019 should count those separately.
+
+## What this deliberately did not build
+
+Arm B. `SuiteResult.arm` still has one value. Every number this session produced
+is arm A, one model, one deployment; the suite's *portability* to arm B is
+asserted by unit tests over the task files and has not been demonstrated by
+running one, because there is nothing to run yet. That is feat-019.

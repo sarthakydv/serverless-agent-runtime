@@ -1,0 +1,29 @@
+{
+  "id": "tally-by-kind",
+  "title": "count by category, ordered exactly",
+  "note": "Aggregation with a stated ordering, including a tie-break. The header row must not be counted. Ground truth, computed from the seed here rather than from any run: \"reading=16\\ncalibration=13\\nmaintenance=8\\noutage=7\\n\".",
+  "prompt": "/logs/events.csv has a header row and then one row per event, `ts,site,kind`. Count how many events there are of each `kind`. Write the result to /logs/tally.txt with one line per kind in the form `kind=count`, ordered by count from largest to smallest, and where two kinds have the same count, by kind name in ascending alphabetical order. End the file with a newline and put nothing else in it. Then reply with the name of the most common kind.",
+  "seed": [
+    {
+      "path": "/logs/events.csv",
+      "text": "ts,site,kind\n2026-03-01,birch,maintenance\n2026-03-02,elm,reading\n2026-03-03,elm,reading\n2026-03-04,cedar,reading\n2026-03-05,elm,reading\n2026-03-06,alder,maintenance\n2026-03-07,birch,calibration\n2026-03-08,birch,calibration\n2026-03-09,alder,outage\n2026-03-10,elm,reading\n2026-03-11,alder,reading\n2026-03-12,cedar,calibration\n2026-03-13,cedar,outage\n2026-03-14,alder,reading\n2026-03-15,elm,calibration\n2026-03-16,alder,reading\n2026-03-17,alder,outage\n2026-03-18,birch,outage\n2026-03-19,elm,calibration\n2026-03-20,cedar,calibration\n2026-03-21,alder,maintenance\n2026-03-22,cedar,calibration\n2026-03-23,elm,calibration\n2026-03-24,alder,calibration\n2026-03-25,elm,reading\n2026-03-26,elm,calibration\n2026-03-27,cedar,reading\n2026-03-28,elm,reading\n2026-03-01,alder,calibration\n2026-03-02,birch,reading\n2026-03-03,alder,reading\n2026-03-04,cedar,maintenance\n2026-03-05,cedar,outage\n2026-03-06,cedar,reading\n2026-03-07,alder,calibration\n2026-03-08,elm,maintenance\n2026-03-09,birch,maintenance\n2026-03-10,cedar,maintenance\n2026-03-11,cedar,reading\n2026-03-12,elm,reading\n2026-03-13,alder,calibration\n2026-03-14,cedar,outage\n2026-03-15,elm,maintenance\n2026-03-16,elm,outage\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_exists",
+      "path": "/logs/tally.txt"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/logs/tally.txt",
+      "text": "reading=16\ncalibration=13\nmaintenance=8\noutage=7\n",
+      "label": "/logs/tally.txt holds every kind with the right count, in the required order"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "\\breading\\b",
+      "label": "the answer names reading as the most common kind"
+    }
+  ]
+}

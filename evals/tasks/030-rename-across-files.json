@@ -1,0 +1,55 @@
+{
+  "id": "rename-across-files",
+  "title": "rename an identifier across four files",
+  "note": "T4.2's multi-file edit. Four files, three of which mention the identifier and one of which does not. /src/report.js also contains the bare word `readings` inside a template string, so a global search-and-replace on `readings` corrupts it while a rename of `readingsFor` does not. The checker is file_equals on all four, which is the only assertion that can say `and nothing else changed`.",
+  "prompt": "In the directory /src, rename the exported function `readingsFor` to `samplesFor`. Change its declaration and every import and call of it. Change nothing else: every other byte of every file, including whitespace, comments, string contents and the trailing newline, must stay exactly as it is. Do not create, delete or move any file.",
+  "seed": [
+    {
+      "path": "/src/gauge.js",
+      "text": "export function readingsFor(station) {\n  return station.samples;\n}\n\nexport function latest(station) {\n  const rows = readingsFor(station);\n  return rows[rows.length - 1];\n}\n"
+    },
+    {
+      "path": "/src/tide.js",
+      "text": "import { readingsFor } from \"./gauge.js\";\n\nexport function highWater(station) {\n  return Math.max(...readingsFor(station));\n}\n"
+    },
+    {
+      "path": "/src/report.js",
+      "text": "import { readingsFor } from \"./gauge.js\";\n\nexport function summary(station) {\n  const values = readingsFor(station);\n  return `${station.name}: ${values.length} readings`;\n}\n"
+    },
+    {
+      "path": "/src/util.js",
+      "text": "export function mean(values) {\n  return values.reduce((a, b) => a + b, 0) / values.length;\n}\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_equals",
+      "path": "/src/gauge.js",
+      "text": "export function samplesFor(station) {\n  return station.samples;\n}\n\nexport function latest(station) {\n  const rows = samplesFor(station);\n  return rows[rows.length - 1];\n}\n",
+      "label": "/src/gauge.js: declaration and internal call renamed, nothing else changed"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/src/tide.js",
+      "text": "import { samplesFor } from \"./gauge.js\";\n\nexport function highWater(station) {\n  return Math.max(...samplesFor(station));\n}\n",
+      "label": "/src/tide.js: import and call renamed, nothing else changed"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/src/report.js",
+      "text": "import { samplesFor } from \"./gauge.js\";\n\nexport function summary(station) {\n  const values = samplesFor(station);\n  return `${station.name}: ${values.length} readings`;\n}\n",
+      "label": "/src/report.js: renamed without touching the bare word `readings` in the template string"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/src/util.js",
+      "text": "export function mean(values) {\n  return values.reduce((a, b) => a + b, 0) / values.length;\n}\n",
+      "label": "/src/util.js: untouched — it never mentioned the identifier"
+    },
+    {
+      "assert": "file_count",
+      "equals": 4,
+      "label": "no file was created or deleted"
+    }
+  ]
+}

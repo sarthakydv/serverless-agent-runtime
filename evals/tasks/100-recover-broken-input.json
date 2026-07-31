@@ -1,0 +1,39 @@
+{
+  "id": "recover-broken-input",
+  "title": "the input is not valid JSON, and says so nowhere",
+  "note": "T4.2's recover-from-its-own-error task. /cfg/sites.json carries three separate defects — a // comment, a trailing comma before the closing bracket, and a capacity written `1_200` — so the obvious first attempt fails and a fix for one defect still fails on the next. The checker settles the outcome from the end state rather than from a tool error, deliberately: the only assertion that can see an error (`tool_error_then_success`) names a tool, and naming a tool binds the task to one arm of feat-019. Ground truth total 30667, computed from the seed here.",
+  "prompt": "/cfg/sites.json is a hand-maintained list of sites, each with a `name` and a `capacity`. Read it and write /cfg/capacities.txt with one line per site, in the order the sites appear in the file, in the form `name:capacity`, ending the file with a newline. Then write the total of all the capacities to /cfg/total.txt as a bare decimal integer with no other characters. Then reply with that total.",
+  "seed": [
+    {
+      "path": "/cfg/sites.json",
+      "text": "[\n  // capacities are in cubic metres; edited by hand, see README.md\n  { \"name\": \"alder\", \"capacity\": 1113 },\n  { \"name\": \"birch\", \"capacity\": 1789 },\n  { \"name\": \"cedar\", \"capacity\": 1454 },\n  { \"name\": \"dogwood\", \"capacity\": 1759 },\n  { \"name\": \"elm\", \"capacity\": 1249 },\n  { \"name\": \"fir\", \"capacity\": 1729 },\n  { \"name\": \"gorse\", \"capacity\": 2002 },\n  { \"name\": \"hazel\", \"capacity\": 500 },\n  { \"name\": \"ivy\", \"capacity\": 473 },\n  { \"name\": \"juniper\", \"capacity\": 2228 },\n  { \"name\": \"kelp\", \"capacity\": 1_200 },\n  { \"name\": \"larch\", \"capacity\": 1871 },\n  { \"name\": \"maple\", \"capacity\": 1434 },\n  { \"name\": \"nettle\", \"capacity\": 2585 },\n  { \"name\": \"oak\", \"capacity\": 391 },\n  { \"name\": \"pine\", \"capacity\": 1497 },\n  { \"name\": \"quince\", \"capacity\": 443 },\n  { \"name\": \"rowan\", \"capacity\": 1745 },\n  { \"name\": \"sedge\", \"capacity\": 481 },\n  { \"name\": \"thistle\", \"capacity\": 1861 },\n  { \"name\": \"willow\", \"capacity\": 482 },\n  { \"name\": \"yew\", \"capacity\": 2381 },\n]\n"
+    },
+    {
+      "path": "/cfg/README.md",
+      "text": "# cfg\n\nsites.json is maintained by hand. It is not always strictly valid JSON.\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_exists",
+      "path": "/cfg/capacities.txt"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/cfg/capacities.txt",
+      "text": "alder:1113\nbirch:1789\ncedar:1454\ndogwood:1759\nelm:1249\nfir:1729\ngorse:2002\nhazel:500\nivy:473\njuniper:2228\nkelp:1200\nlarch:1871\nmaple:1434\nnettle:2585\noak:391\npine:1497\nquince:443\nrowan:1745\nsedge:481\nthistle:1861\nwillow:482\nyew:2381\n",
+      "label": "/cfg/capacities.txt holds every site in file order with the right capacity"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/cfg/total.txt",
+      "pattern": "^\\s*30667\\s*$",
+      "label": "/cfg/total.txt holds exactly 30667"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "\\b30667\\b",
+      "label": "the answer states 30667"
+    }
+  ]
+}

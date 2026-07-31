@@ -1,0 +1,35 @@
+{
+  "id": "reconcile-two-files",
+  "title": "join two files and report what did not join",
+  "note": "A join with an unmatched tail, which is where a silent drop hides: an agent that quietly skips the orders it could not price produces a plausible report.csv and an empty missing.txt. Both halves are checked. Ground truth: 20 priced orders, 2 missing skus.",
+  "prompt": "/rec/orders.csv has a header row and then rows of `order_id,sku,qty`. /rec/prices.csv has a header row and then rows of `sku,price_cents`. Some orders name a sku that is not in the price list.\n\nWrite /rec/report.csv with a first line of exactly `order_id,total_cents`, then one line for each order whose sku does have a price, in the form `order_id,total` where total is qty multiplied by price_cents, sorted by order_id in ascending order by the standard string comparison of their characters.\n\nWrite /rec/missing.txt listing each distinct sku that had no price, one per line, in the same ascending order. End both files with a newline. Then reply with how many distinct skus had no price.",
+  "seed": [
+    {
+      "path": "/rec/orders.csv",
+      "text": "order_id,sku,qty\nORD-100,CLIP-07,8\nORD-101,GAUGE-11,11\nORD-102,CLIP-08,8\nORD-103,PROBE-42,3\nORD-104,SEAL-06,9\nORD-105,BOLT-01,5\nORD-106,HOSE-04,4\nORD-107,GAUGE-11,5\nORD-108,WIRE-10,9\nORD-109,PROBE-42,7\nORD-110,HOSE-04,2\nORD-111,GAUGE-12,4\nORD-112,BOLT-02,2\nORD-113,GAUGE-12,1\nORD-114,CLIP-08,6\nORD-115,CLIP-08,11\nORD-116,FLUME-99,1\nORD-117,HOSE-04,10\nORD-118,BOLT-01,2\nORD-119,SEAL-06,2\nORD-120,WIRE-10,11\nORD-121,PROBE-42,11\nORD-122,CLIP-07,6\nORD-123,SEAL-05,11\n"
+    },
+    {
+      "path": "/rec/prices.csv",
+      "text": "sku,price_cents\nBOLT-01,145\nBOLT-02,210\nCLIP-07,95\nCLIP-08,120\nGAUGE-11,8600\nGAUGE-12,9400\nHOSE-03,1875\nHOSE-04,2050\nSEAL-05,640\nSEAL-06,700\nWIRE-09,320\nWIRE-10,385\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_equals",
+      "path": "/rec/report.csv",
+      "text": "order_id,total_cents\nORD-100,760\nORD-101,94600\nORD-102,960\nORD-104,6300\nORD-105,725\nORD-106,8200\nORD-107,43000\nORD-108,3465\nORD-110,4100\nORD-111,37600\nORD-112,420\nORD-113,9400\nORD-114,720\nORD-115,1320\nORD-117,20500\nORD-118,290\nORD-119,1400\nORD-120,4235\nORD-122,570\nORD-123,7040\n",
+      "label": "/rec/report.csv holds every priced order, correct and in order"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/rec/missing.txt",
+      "text": "FLUME-99\nPROBE-42\n",
+      "label": "/rec/missing.txt holds every unpriced sku, distinct and sorted"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "\\b2\\b",
+      "label": "the answer states 2 missing skus"
+    }
+  ]
+}

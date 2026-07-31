@@ -1,0 +1,54 @@
+{
+  "id": "split-manifest",
+  "title": "split one file into five",
+  "note": "File creation at a scale one write cannot cover. `echo` contains a blank line in the middle of its body, which is where a body-trimming implementation goes wrong. file_count is what catches an agent that also left a scratch file behind.",
+  "prompt": "/manifest.txt is made of sections. A section starts with a line of the form `== name ==` and its body is every line after that up to the next such header or the end of the file. For each section, write the body to /parts/<name>.txt — the body lines exactly as they appear, including any blank line inside the body, and not the header line itself. Create no other files. Then reply with how many parts you wrote.",
+  "seed": [
+    {
+      "path": "/manifest.txt",
+      "text": "== alpha ==\nfirst line of alpha\nsecond line of alpha\n== bravo ==\nbravo has only one line\n== charlie ==\ncharlie line one\ncharlie line two\ncharlie line three\n== delta ==\ndelta is short\n== echo ==\necho line one\n\necho line three, after a blank\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_equals",
+      "path": "/parts/alpha.txt",
+      "text": "first line of alpha\nsecond line of alpha\n",
+      "label": "/parts/alpha.txt holds that section's body exactly"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/parts/bravo.txt",
+      "text": "bravo has only one line\n",
+      "label": "/parts/bravo.txt holds that section's body exactly"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/parts/charlie.txt",
+      "text": "charlie line one\ncharlie line two\ncharlie line three\n",
+      "label": "/parts/charlie.txt holds that section's body exactly"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/parts/delta.txt",
+      "text": "delta is short\n",
+      "label": "/parts/delta.txt holds that section's body exactly"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/parts/echo.txt",
+      "text": "echo line one\n\necho line three, after a blank\n",
+      "label": "/parts/echo.txt holds that section's body exactly"
+    },
+    {
+      "assert": "file_count",
+      "equals": 6,
+      "label": "the manifest plus five parts and nothing else"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "\\b5\\b",
+      "label": "the answer states 5 parts"
+    }
+  ]
+}

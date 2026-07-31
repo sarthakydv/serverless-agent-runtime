@@ -6,17 +6,17 @@ startup. Per-feature evidence lives in `docs/evidence/<feat-id>.md`.
 
 ## Current State
 
-**Last updated:** 2026-07-31 (session 17 — feat-017, eval harness)
+**Last updated:** 2026-07-31 (session 18 — feat-018, the eval task suite)
 **Active feature:** none. Nothing is `in-progress`.
-**Next feature:** **feat-018 (the ~15-task suite)**.
+**Next feature:** **feat-019 (the comparison, T4.3 — the project's headline)**.
 
-**M0 through M3 are complete and M4 has begun.** feat-001 → feat-017 are `done`,
+**M0 through M3 are complete and M4 has begun.** feat-001 → feat-018 are `done`,
 each with its acceptance output pasted verbatim in `docs/evidence/`. The agent
 loop, its transcript, its filesystem and its sandbox all live inside one Durable
 Object; model-written JavaScript runs in a fresh V8 isolate per call with
 `ctx.fs` / `ctx.http` / `ctx.log` as its only capabilities, bounded in CPU, in
-wall clock and in output size. `bun run evals` now measures the whole thing
-against the deployed Worker and prints a results table.
+wall clock and in output size. `bun run evals` measures the whole thing against
+the deployed Worker, and there are now **fifteen tasks** in it that discriminate.
 
 Run `./init.sh` for the tracker's own count of what is done, what is in flight,
 and what is next available. Do not read `feature_list.json` end to end — read the
@@ -30,7 +30,7 @@ entry for the feature you are taking.
 | M1 — agent in the DO | feat-005 … feat-008 | **complete** |
 | M2 — filesystem | feat-009 … feat-013 | **complete** |
 | M3 — code mode | feat-014 … feat-016 | **complete** |
-| M4 — evidence | feat-017 … feat-022 | **in progress** — feat-017 done |
+| M4 — evidence | feat-017 … feat-022 | **in progress** — feat-017, feat-018 done |
 
 One line per finished feature. The full pasted output is in
 `docs/evidence/<feat-id>.md` — same id, no exceptions.
@@ -54,6 +54,7 @@ One line per finished feature. The full pasted output is in
 | feat-015 Capability stubs + tenant binding | ten attacks run deployed, every one fails |
 | feat-016 Execution limits | runaway dies at 7.5 s on a declared CPU ceiling, yielding loop at 20 s on the wall clock, `ctx.fs` bounded in bytes, DO never reconstructed |
 | feat-017 Eval harness | 3 tasks × k=3 = 9 runs deployed, 58 794 tokens; negative control `xfail`; a real model alias caught by the served-model guard |
+| feat-018 Eval task suite | 15 tasks × k=3 = 45 runs deployed: 9 pass, 2 fail, 2 flaky, control `xfail` — it **discriminates**; three of the four failures are one dropped newline, kept unchanged |
 
 ### What's in progress
 
@@ -70,15 +71,41 @@ pushed. **`docs/DECISIONS.md`'s index is generated:** append, then
 for the three disabled Biome rules are in `session-handoff.md` and
 `docs/DECISIONS.md`.
 
-### What's next — feat-018 (the ~15-task suite)
+### What's next — feat-019 (T4.3, the comparison — the project's headline)
 
-feat-017 built the instrument; feat-018 fills it. `evals/tasks/` holds **three**
-samples — enough to prove the table prints and that the checker discriminates.
-T4.2 wants ~15, and **its acceptance is that the suite discriminates**: not
-everything passes, not everything fails. Read `evals/types.ts` first — the eleven
-assertion types are documented there, an unknown `assert` is a **load error**
-rather than an ignored line, and `no_truncated_results` is the one that catches
-feat-016's successful-and-partial trap.
+The instrument (feat-017) and the tasks (feat-018) are both in place. feat-019
+runs the same fifteen tasks under **two arms** — A, the curated tool surface; B,
+`run_js` alone with a raw fs API — across three model tiers at k=3. Arm B does
+not exist yet; building it is the first half of the feature.
+
+Three things it must not rediscover the hard way:
+
+- **`glm-4.5-air` does not pin** — z.ai serves `glm-4.7` for it silently
+  (feat-017). T4.3's model list is wrong as written; `glm-4.5` pins and is the
+  natural replacement, but choosing it is feat-019's decision to record.
+- **The sweep is heavier than the old estimate.** feat-018 measured **11 744
+  tokens and 22.2 s per run**, not feat-017's 6 533 and 7.8 s. 270 runs is about
+  **3.2 M tokens and ~100 minutes**, ~33 of them on the `glm-4.7` tier alone
+  (published concurrency 1, so strictly sequential).
+- **Three of the suite's four discriminating tasks fail on one thing** — a
+  dropped trailing newline. `arm A scored 12/15` is not twelve independent
+  competences. Details in `docs/evidence/feat-018.md` §6.
+
+### What feat-018 established about the suite itself
+
+Full detail in `docs/DECISIONS.md` and `docs/evidence/feat-018.md`.
+
+- **It discriminates**: 9 pass · 2 fail · 2 flaky · 1 `xfail`, exit 0. **Nothing
+  was weakened after the run** — the two 0/3 tasks are committed exactly as
+  written, `070-split-manifest`'s known prompt ambiguity included.
+- **No task names a tool or a model**, so every one runs under both arms.
+  `no_tool_errors` was dropped from feat-017's samples because only arm A's tools
+  throw — keeping it would hand arm B free points. Unit tests assert this.
+- **`test/eval-tasks.test.ts` recomputes every ground truth from the committed
+  seed**, and each of its three gates was broken and watched to fail.
+- **`turn-failed` is not `harness-failed`.** One `bulk-series` run died at
+  127 169 ms with `Network connection lost.`; it costs the task a point and still
+  exits 0. Count those separately from wrong answers.
 
 ### What feat-017 established, and the one thing it invalidated
 
@@ -145,7 +172,10 @@ Open only. Everything resolved is in `docs/history/sessions.md`.
 
 **Not a blocker — token spend.** feat-019 is 15 tasks × 2 arms × 3 model tiers ×
 k=3 = **270 runs** per sweep against GLM (feat-017 settled that k, not 1, is the
-unit; its own 9 runs spent 58 794 tokens). The z.ai coding plan is generous enough that this
+unit). **feat-018 measured the real per-run cost on the real tasks: 11 744 tokens
+and 22.2 s, so ~3.2 M tokens and ~100 minutes per sweep** — the older figure,
+extrapolated from feat-017's three light samples, was low by 1.8×. The z.ai
+coding plan is generous enough that this
 does not gate the sweep, and **work should not be scoped down to save tokens.**
 Spend is still **recorded**, for a different reason than budgeting: tokens per
 task are an eval result, and a comparison that reports pass rates without cost
@@ -225,6 +255,16 @@ narrative is in `docs/history/sessions.md`.
 16. **The eval suite keeps a negative control that must fail.** A harness
     reporting all-pass on a broken agent measures nothing. `bun run evals` exits
     non-zero if `900-negative-control.json` ever passes.
+17. **An eval task may not name a tool or a model, in its prompt or its
+    checker.** Each of the fifteen runs under both of feat-019's arms, and arm B
+    has one tool. `no_tool_errors` is the subtle one: only arm A's file tools
+    throw, so it can only ever subtract points from arm A.
+    `test/eval-tasks.test.ts` enforces this and was watched to fail.
+18. **A failing eval task is a result, not a bug to fix.** Write the checker,
+    commit it, then run. Three of feat-018's four discriminating tasks fail on a
+    dropped trailing newline and are kept exactly as written — a suite tuned
+    until the agent looks good measures nothing, and every edit made after seeing
+    a failure runs in the same direction.
 
 ## Deployed state
 

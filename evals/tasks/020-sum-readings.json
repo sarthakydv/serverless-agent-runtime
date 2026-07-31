@@ -1,7 +1,7 @@
 {
   "id": "sum-readings",
   "title": "sum a filtered column, exactly",
-  "note": "feat-017 sample. Sixty rows and a filter: the answer is not guessable and a model that eyeballs it gets it wrong, so this is the task that needs computation rather than prose. Ground truth 31876 was computed outside the harness.",
+  "note": "feat-017 sample. Sixty rows and a filter: the answer is not guessable and a model that eyeballs it gets it wrong, so this is the task that needs computation rather than prose. Ground truth 31876 was computed outside the harness. feat-018 removed its `no_tool_errors` and `no_truncated_results` assertions, before running anything: the first can only fail in arm A, where a stray read of a path that is not there throws, and the second cannot fire at all on a 1.2 kB file. Recorded in docs/DECISIONS.md.",
   "prompt": "The file /data/readings.csv has a header row and then sixty rows of `station,depth_cm,flag`. Add up the depth_cm values of every row whose flag is exactly `ok`, ignoring rows flagged `suspect`. Write the total to /data/total.txt as a bare integer with no other characters, no units and no trailing newline text. Then reply with that integer.",
   "seed": [
     {
@@ -24,12 +24,6 @@
       "assert": "answer_matches",
       "pattern": "31876",
       "label": "the final answer states 31876"
-    },
-    {
-      "assert": "no_tool_errors"
-    },
-    {
-      "assert": "no_truncated_results"
     }
   ]
 }

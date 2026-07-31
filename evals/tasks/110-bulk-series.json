@@ -1,0 +1,62 @@
+{
+  "id": "bulk-series",
+  "title": "generate past the R2 threshold, then read it back",
+  "note": "T4.2's R2-sized task. The file is 1064663 bytes, above src/fs/limits.ts's SPILLOVER_THRESHOLD of 1 048 576, so it cannot be stored inline and the row keeps an R2 pointer instead — the file_bytes floor below is what makes that a property of the run rather than an intention. The content is far too large to be emitted as a tool argument and too large for one read to return, so the second half of the task reads it back out of R2. `no_truncated_results` is asserted here and nowhere else: on this task a truncated tool result means the agent worked from a subset of a file whose whole point is that it exceeds every cap. Ground truth 13689974535286, computed here.",
+  "timeoutMs": 300000,
+  "prompt": "Write the file /bulk/series.csv. Its first line must be exactly `i,square`. After that it must have one line for each whole number i from 1 to 66000 inclusive, in ascending order, each line being i, then a comma, then i multiplied by itself, with no spaces. Every line, including the last, ends with a newline. Then, using that file, add up the second column of every row whose first column is exactly divisible by 7, write that total to /bulk/answer.txt as a bare decimal integer with no other characters, and reply with that total.",
+  "check": [
+    {
+      "assert": "file_exists",
+      "path": "/bulk/series.csv"
+    },
+    {
+      "assert": "file_bytes",
+      "path": "/bulk/series.csv",
+      "atLeast": 1048577,
+      "label": "/bulk/series.csv is past the 1 MiB spillover threshold, so it lives in R2"
+    },
+    {
+      "assert": "file_bytes",
+      "path": "/bulk/series.csv",
+      "atLeast": 1064663,
+      "atMost": 1064663,
+      "label": "/bulk/series.csv is exactly 1064663 bytes"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/bulk/series.csv",
+      "pattern": "^i,square$",
+      "flags": "m",
+      "label": "the header line is exactly `i,square`"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/bulk/series.csv",
+      "pattern": "^41237,1700490169$",
+      "flags": "m",
+      "label": "row 41237 is present and correct"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/bulk/series.csv",
+      "pattern": "^66000,4356000000$",
+      "flags": "m",
+      "label": "the last row is 66000,4356000000"
+    },
+    {
+      "assert": "file_matches",
+      "path": "/bulk/answer.txt",
+      "pattern": "^\\s*13689974535286\\s*$",
+      "label": "/bulk/answer.txt holds exactly 13689974535286"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "\\b13689974535286\\b",
+      "label": "the answer states 13689974535286"
+    },
+    {
+      "assert": "no_truncated_results",
+      "label": "no tool result was a subset of the truth"
+    }
+  ]
+}

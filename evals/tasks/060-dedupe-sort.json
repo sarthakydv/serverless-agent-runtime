@@ -1,0 +1,29 @@
+{
+  "id": "dedupe-sort",
+  "title": "normalise, deduplicate and sort a list",
+  "note": "Duplicates differ by case and by surrounding whitespace, and there are blank and whitespace-only lines. Ground truth is 10 distinct names, computed from the seed here.",
+  "prompt": "/in/stations.txt is a list of station names, one per line. The same station appears more than once, sometimes in different capitalisation and sometimes with spaces around it, and some lines are blank or contain only spaces. Write /out/stations.txt containing each distinct station exactly once: strip the leading and trailing spaces, lower-case the name, drop any line that is empty once stripped, and sort the results in ascending order by the standard string comparison of their characters. One name per line, end the file with a newline, nothing else in the file. Then reply with how many distinct stations there were.",
+  "seed": [
+    {
+      "path": "/in/stations.txt",
+      "text": "Alder Point\nbirch hollow\nCedar Reach\nDogwood Bend\nElm Stair\nFir Landing\nGorse Head\nHazel Ford\nIvy Bank\nJuniper Spit\nalder point\nbirch hollow\n\ncedar reach\ndogwood bend\n  ELM STAIR  \nelm stair\nfir landing\n  GORSE HEAD  \n  HAZEL FORD  \nivy bank\n\njuniper spit\n\n   \nAlder Point\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_exists",
+      "path": "/out/stations.txt"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/out/stations.txt",
+      "text": "alder point\nbirch hollow\ncedar reach\ndogwood bend\nelm stair\nfir landing\ngorse head\nhazel ford\nivy bank\njuniper spit\n",
+      "label": "/out/stations.txt holds every distinct name once, normalised and sorted"
+    },
+    {
+      "assert": "answer_matches",
+      "pattern": "\\b10\\b",
+      "label": "the answer states 10 distinct stations"
+    }
+  ]
+}

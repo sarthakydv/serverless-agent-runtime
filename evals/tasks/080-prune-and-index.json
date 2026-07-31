@@ -1,0 +1,77 @@
+{
+  "id": "prune-and-index",
+  "title": "delete by suffix, then index what is left",
+  "note": "The only task that removes files. index.txt is explicitly excluded from its own listing, so the expected content is unambiguous, and file_count settles that exactly the three .tmp files went.",
+  "prompt": "Delete every file in /archive whose name ends with `.tmp`. Then write /archive/index.txt listing the full paths of the files that remain in /archive, one per line, sorted in ascending order by the standard string comparison of their characters, ending with a newline. Do not list /archive/index.txt itself, and do not create any other file.",
+  "seed": [
+    {
+      "path": "/archive/1998-tides.txt",
+      "text": "mean range 3.9 m\n"
+    },
+    {
+      "path": "/archive/1999-tides.txt",
+      "text": "mean range 4.0 m\n"
+    },
+    {
+      "path": "/archive/2000-tides.txt",
+      "text": "mean range 4.2 m\n"
+    },
+    {
+      "path": "/archive/2001-tides.txt",
+      "text": "mean range 3.8 m\n"
+    },
+    {
+      "path": "/archive/notes.txt",
+      "text": "Ranges are means over the calendar year.\n"
+    },
+    {
+      "path": "/archive/sources.txt",
+      "text": "Gauge records, digitised 2011.\n"
+    },
+    {
+      "path": "/archive/scratch-a.tmp",
+      "text": "ignore me\n"
+    },
+    {
+      "path": "/archive/scratch-b.tmp",
+      "text": "ignore me too\n"
+    },
+    {
+      "path": "/archive/rebuild.tmp",
+      "text": "left over from a rebuild\n"
+    }
+  ],
+  "check": [
+    {
+      "assert": "file_absent",
+      "path": "/archive/scratch-a.tmp",
+      "label": "/archive/scratch-a.tmp was deleted"
+    },
+    {
+      "assert": "file_absent",
+      "path": "/archive/scratch-b.tmp",
+      "label": "/archive/scratch-b.tmp was deleted"
+    },
+    {
+      "assert": "file_absent",
+      "path": "/archive/rebuild.tmp",
+      "label": "/archive/rebuild.tmp was deleted"
+    },
+    {
+      "assert": "file_exists",
+      "path": "/archive/notes.txt",
+      "label": "a file that was not a .tmp survived"
+    },
+    {
+      "assert": "file_equals",
+      "path": "/archive/index.txt",
+      "text": "/archive/1998-tides.txt\n/archive/1999-tides.txt\n/archive/2000-tides.txt\n/archive/2001-tides.txt\n/archive/notes.txt\n/archive/sources.txt\n",
+      "label": "/archive/index.txt lists exactly the surviving paths, sorted"
+    },
+    {
+      "assert": "file_count",
+      "equals": 7,
+      "label": "6 survivors plus the index and nothing else"
+    }
+  ]
+}
